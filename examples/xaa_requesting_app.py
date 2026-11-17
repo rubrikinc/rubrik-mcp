@@ -18,6 +18,8 @@ Environment:
     XAA_MCP_CLIENT_ID       Client ID from `rubrik-mcp-xaa add-client`
     XAA_MCP_CLIENT_SECRET   Its secret
     XAA_SCOPE               Scope to request (default rsc.read)
+    XAA_CA_BUNDLE           CA file to trust for the MCP server, e.g. a local
+                            proxy's root certificate. Okta calls use the default store.
 
 The Okta requesting app needs the sign-in redirect URI
 http://localhost:8765/callback and the Authorization Code + Refresh Token grants.
@@ -126,8 +128,9 @@ def main():
     id_jag = r.json()["access_token"]
     print(f"[2] ID-JAG claims: {json.dumps(peek(id_jag), indent=2)}")
 
-    meta = httpx.get(f"{issuer.rstrip('/')}/.well-known/oauth-authorization-server").json()
-    r = httpx.post(meta["token_endpoint"], auth=(mcp_id, mcp_secret), data={
+    mcp_http = httpx.Client(verify=os.environ.get("XAA_CA_BUNDLE") or True)
+    meta = mcp_http.get(f"{issuer.rstrip('/')}/.well-known/oauth-authorization-server").json()
+    r = mcp_http.post(meta["token_endpoint"], auth=(mcp_id, mcp_secret), data={
         "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": id_jag, "scope": scope,
     })
     show("3 redeem", r)
@@ -136,10 +139,10 @@ def main():
 
     headers = {"Authorization": f"Bearer {access}", "Accept": "application/json, text/event-stream"}
     mcp_url = f"{issuer.rstrip('/')}/mcp"
-    r = httpx.post(mcp_url, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    r = mcp_http.post(mcp_url, headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "xaa-test", "version": "1"}}})
     show("4 initialize", r)
-    r = httpx.post(mcp_url, headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    r = mcp_http.post(mcp_url, headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     show("4 tools/list", r)
     data = next(json.loads(line[5:]) for line in r.text.splitlines() if line.startswith("data:"))
     names = [t["name"] for t in data["result"]["tools"]]

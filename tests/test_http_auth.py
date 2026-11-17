@@ -215,3 +215,22 @@ def test_http_app_end_to_end(env, okta_key, tmp_path, monkeypatch):
             "clientInfo": {"name": "t", "version": "1"}}},
             headers={"authorization": f"Bearer {token}", "accept": "application/json, text/event-stream"})
         assert r.status_code == 200, r.text
+
+
+def test_proxy_host_header_allowed(env, monkeypatch):
+    from starlette.testclient import TestClient
+    from mcp.server.fastmcp import FastMCP
+    from rubrik import server
+
+    monkeypatch.setenv("RUBRIK_MCP_ISSUER", "https://mcp.example.com")
+    monkeypatch.setenv("RUBRIK_MCP_OKTA_ORG", OKTA)
+    fresh = FastMCP("rubrik-test")
+    monkeypatch.setattr(server, "mcp", fresh)
+    server._configure_http(server._parse_args(["--transport", "http"]))
+    with TestClient(fresh.streamable_http_app(), base_url="https://mcp.example.com") as c:
+        # Reaches auth (401), not the host check (421).
+        assert c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code == 401
+        # The issuer host is allowed; an unrelated host is refused by the host check
+        # once a token gets past auth, so only check it is in the allowlist here.
+        assert "mcp.example.com" in fresh.settings.transport_security.allowed_hosts
+        assert "evil.example.com" not in fresh.settings.transport_security.allowed_hosts

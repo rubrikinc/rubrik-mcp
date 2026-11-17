@@ -2755,22 +2755,26 @@ def _configure_http(args) -> None:
         print(f"[rubrik] HTTP auth: Okta XAA, issuer {cfg.issuer}, trusting ID-JAGs from {cfg.okta_org}",
               file=sys.stderr, flush=True)
 
-    if args.host not in _LOOPBACK_HOSTS:
-        # Behind a proxy the Host header is the public name, which the SDK's
-        # loopback allowlist would reject. Allow the configured public host and
-        # leave TLS and hostname policy to the proxy.
-        allowed = [h.strip() for h in os.environ.get("RUBRIK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
-        resource = os.environ.get("RUBRIK_MCP_RESOURCE_URL", "") or os.environ.get("RUBRIK_MCP_ISSUER", "")
-        if resource:
-            from urllib.parse import urlparse
-            netloc = urlparse(resource).netloc
-            if netloc:
-                allowed.append(netloc)
+    # Behind a TLS proxy the Host header is the public name, which the SDK's
+    # loopback-only allowlist would reject (421). Allow the configured public
+    # host on top of loopback; TLS and hostname policy belong to the proxy.
+    from urllib.parse import urlparse
+    allowed = [h.strip() for h in os.environ.get("RUBRIK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    for var in ("RUBRIK_MCP_RESOURCE_URL", "RUBRIK_MCP_ISSUER"):
+        netloc = urlparse(os.environ.get(var, "")).netloc
+        if netloc and netloc not in allowed:
+            allowed.append(netloc)
+    if args.host in _LOOPBACK_HOSTS:
+        allowed += ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    if allowed:
+        origins = [f"https://{h}" for h in allowed if not h.endswith(":*")]
+        if args.host in _LOOPBACK_HOSTS:
+            origins += ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
         mcp.settings.transport_security = TransportSecuritySettings(
-            enable_dns_rebinding_protection=bool(allowed),
-            allowed_hosts=allowed,
-            allowed_origins=[f"https://{h}" for h in allowed],
+            enable_dns_rebinding_protection=True, allowed_hosts=allowed, allowed_origins=origins,
         )
+    elif args.host not in _LOOPBACK_HOSTS:
+        mcp.settings.transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
 def main(argv: list[str] | None = None):
