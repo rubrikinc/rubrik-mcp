@@ -18,6 +18,7 @@ Environment:
     XAA_MCP_CLIENT_ID       Client ID from `rubrik-mcp-xaa add-client`
     XAA_MCP_CLIENT_SECRET   Its secret
     XAA_SCOPE               Scope to request (default rsc.read)
+    XAA_RESOURCE            Resource indicator for the ID-JAG (default <issuer>/mcp; "" omits it)
     XAA_CA_BUNDLE           CA file to trust for the MCP server, e.g. a local
                             proxy's root certificate. Okta calls use the default store.
 
@@ -69,8 +70,14 @@ def sign_in(org, client_id, client_secret):
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            result.update({k: v[0] for k, v in q.items()})
+            parsed = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            # Ignore anything that is not Okta's redirect (favicon, probes).
+            if parsed.path != "/callback" or not ({"code", "error"} & q.keys()):
+                self.send_response(404)
+                self.end_headers()
+                return
+            result.update(q)
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
@@ -80,7 +87,13 @@ def sign_in(org, client_id, client_secret):
             pass
 
     srv = http.server.HTTPServer(("localhost", REDIRECT_PORT), Handler)
-    t = threading.Thread(target=srv.handle_request)
+    srv.timeout = 1
+
+    def wait_for_callback():
+        while not result:
+            srv.handle_request()
+
+    t = threading.Thread(target=wait_for_callback)
     t.start()
     url = f"{org}/oauth2/v1/authorize?" + urllib.parse.urlencode({
         "client_id": client_id, "response_type": "code", "redirect_uri": REDIRECT_URI,
@@ -116,14 +129,24 @@ def main():
 
     refresh = sign_in(org, okta_id, okta_secret)
 
-    r = httpx.post(f"{org}/oauth2/v1/token", data={
+    exchange = {
         "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
         "requested_token_type": "urn:ietf:params:oauth:token-type:id-jag",
         "subject_token": refresh,
         "subject_token_type": "urn:ietf:params:oauth:token-type:refresh_token",
-        "audience": issuer, "resource": f"{issuer.rstrip('/')}/mcp", "scope": scope,
+        "audience": issuer, "scope": scope,
         "client_id": okta_id, "client_secret": okta_secret,
-    })
+    }
+    # The resource parameter must match a resource identifier configured on the
+    # Okta resource app. XAA_RESOURCE="" omits it.
+    resource = os.environ.get("XAA_RESOURCE", f"{issuer.rstrip('/')}/mcp")
+    if resource:
+        exchange["resource"] = resource
+    r = httpx.post(f"{org}/oauth2/v1/token", data=exchange)
+    if r.status_code == 400 and "invalid_target" in r.text and "resource" in exchange:
+        print(f"[2] invalid_target with resource={resource}; retrying without resource")
+        exchange.pop("resource")
+        r = httpx.post(f"{org}/oauth2/v1/token", data=exchange)
     show("2 ID-JAG exchange", r)
     id_jag = r.json()["access_token"]
     print(f"[2] ID-JAG claims: {json.dumps(peek(id_jag), indent=2)}")

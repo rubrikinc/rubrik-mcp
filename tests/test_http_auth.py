@@ -34,6 +34,18 @@ def okta_key():
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_audit_log(monkeypatch, tmp_path):
+    # server.audit_logger is bound to the real config dir at import time; keep
+    # these tests from writing token events into the developer's audit log.
+    import logging
+    from rubrik import server
+    audit = logging.getLogger("rubrik.mcp.audit.test_http_auth")
+    audit.handlers = [logging.FileHandler(tmp_path / "audit.log")]
+    audit.propagate = False
+    monkeypatch.setattr(server, "audit_logger", audit)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("RUBRIK_MCP_CONFIG_DIR", str(tmp_path))
