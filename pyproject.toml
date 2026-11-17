@@ -92,6 +92,7 @@ include = [
 [project.scripts]
 rubrik-mcp = "rubrik.server:main"
 rubrik-job-monitor = "rubrik.server:job_monitor_main"
+rubrik-mcp-xaa = "rubrik.http_auth:admin_main"
 
 [tool.pytest.ini_options]
 markers = [

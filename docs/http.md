@@ -18,61 +18,90 @@ the server itself speaks plain HTTP.
 | `--port` | `RUBRIK_MCP_PORT` | `8000` |
 | `--auth` | `RUBRIK_MCP_AUTH` | `okta` |
 
-## Authentication
+## Authentication: Okta Cross App Access
 
-In HTTP mode every request must carry an Okta access token as
-`Authorization: Bearer <token>`. The server is an OAuth resource server: it
-validates tokens and never runs a login flow itself. It publishes Protected
-Resource Metadata (RFC 9728) at `/.well-known/oauth-protected-resource/mcp`, and
-a request without a valid token gets a `401` whose `WWW-Authenticate` header
-points the client to that metadata.
+In HTTP mode the server uses Okta Cross App Access (XAA). The server is its own
+OAuth authorization server as well as the MCP resource server. Okta does not
+issue the access token for this server; Okta vouches for the user, and the
+server issues the token.
+
+1. The user signs in to the AI client (the requesting app) with Okta.
+2. The AI client exchanges its Okta refresh token at the Okta org authorization
+   server for an Identity Assertion JWT Authorization Grant (ID-JAG). The
+   ID-JAG's audience is this server's issuer URL. Okta checks that an admin has
+   allowed this AI agent to connect to this server.
+3. The AI client posts the ID-JAG to this server's `/token` endpoint with the
+   `jwt-bearer` grant, authenticating with a client ID and secret that this
+   server issued to it.
+4. The server checks the ID-JAG against Okta's signing keys (issuer, `typ`,
+   signature, audience, expiry, client ID) and returns a short-lived access
+   token that it signs itself. It never issues a refresh token; when the access
+   token expires the client gets a new ID-JAG.
+5. The AI client calls `/mcp` with that access token.
+
+Okta never connects to the server. The server needs outbound access to Okta to
+fetch signing keys, and the AI client needs to reach `/token` and `/mcp`. If
+every AI client runs inside your network, the server can use a private hostname.
+
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `RUBRIK_MCP_ISSUER` | yes | This server's issuer URL, e.g. `https://mcp.acme.com`. Must match the **Issuer URL** on the resource app in Okta exactly, including any trailing slash. Okta does not let you change it without resetting the connection. |
+| `RUBRIK_MCP_OKTA_ORG` | yes | Your Okta org URL, e.g. `https://acme.okta.com`. Not a custom authorization server. |
+| `RUBRIK_MCP_RESOURCE_URL` | no | The MCP endpoint URL. Defaults to `<issuer>/mcp`. |
+| `RUBRIK_MCP_SCOPES` | no | Scopes the server grants. Default `rsc.read`. |
+| `RUBRIK_MCP_TOKEN_TTL` | no | Access token lifetime in seconds, 60 to 3600. Default 900. |
+| `RUBRIK_MCP_ALLOWED_HOSTS` | no | Extra `Host` header values to accept, comma-separated. |
 
 `--auth none` turns authentication off. The server refuses this unless it is
 bound to a loopback address.
 
-| Variable | Required | Meaning |
-|----------|----------|---------|
-| `RUBRIK_MCP_OKTA_ISSUER` | yes | Issuer of the Okta custom authorization server, e.g. `https://acme.okta.com/oauth2/aus1a2b3c4d5` |
-| `RUBRIK_MCP_RESOURCE_URL` | yes | Public URL of the MCP endpoint, e.g. `https://mcp.acme.com/mcp` |
-| `RUBRIK_MCP_OKTA_AUDIENCE` | no | Expected `aud` claim. Defaults to `RUBRIK_MCP_RESOURCE_URL` |
-| `RUBRIK_MCP_REQUIRED_SCOPES` | no | Scopes every token must carry, space- or comma-separated |
-| `RUBRIK_MCP_ALLOWED_HOSTS` | no | Extra `Host` header values to accept, comma-separated. The resource URL's host is always allowed |
+### Endpoints
 
-The server checks the token signature against the issuer's keys
-(`<issuer>/v1/keys`), plus issuer, audience, expiry, and required scopes. The
-token subject and client ID go into each audit log entry.
+| Path | Purpose |
+|------|---------|
+| `/mcp` | MCP endpoint. Requires `Authorization: Bearer <access token>`. |
+| `/token` | Redeems an ID-JAG for an access token. |
+| `/.well-known/oauth-authorization-server` | Authorization server metadata, including the `id-jag` grant profile. |
+| `/.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata (RFC 9728). |
 
-## How Cross App Access fits
+### Server state
 
-With Cross App Access (XAA), the user's AI client gets a token for this server
-through Okta, with no separate consent screen:
+These files live in the config directory (`RUBRIK_MCP_CONFIG_DIR`), mode `0600`:
 
-1. The user signs in to the AI client with Okta SSO.
-2. The AI client exchanges the user's ID token at the Okta org authorization
-   server for an Identity Assertion JWT Authorization Grant (ID-JAG), using
-   RFC 8693 token exchange. Okta checks that an admin has allowed the AI client
-   to connect to this resource.
-3. The AI client presents the ID-JAG to the custom authorization server named
-   in `RUBRIK_MCP_OKTA_ISSUER`, using the RFC 7523 `jwt-bearer` grant, and gets
-   an access token.
-4. The AI client calls `/mcp` with that access token.
+- `xaa-signing-key.pem` signs access tokens. The server creates it on first
+  start. If you run more than one replica, give them all the same key.
+- `xaa-clients.json` lists the AI agents allowed to redeem ID-JAGs, with hashed
+  secrets.
 
-Steps 1 to 3 happen between the client and Okta. The server sees only step 4,
-so it validates XAA tokens the same way as any other Okta access token.
+Register an AI agent with:
 
-Okta setup:
+```bash
+rubrik-mcp-xaa add-client <client_id>
+```
 
-- Create a custom authorization server whose audience matches
-  `RUBRIK_MCP_OKTA_AUDIENCE` (or the resource URL).
-- Add the scopes you list in `RUBRIK_MCP_REQUIRED_SCOPES`.
-- Register the AI client as the requesting app and this server as the resource
-  app, and set up the Cross App Access connection between them.
-- Add an access policy rule that allows the JWT Bearer grant type.
+The command prints the client secret once. Enter the client ID in Okta as the
+AI agent's client ID in the resource connection, and give both values to the AI
+client.
+
+### Okta setup
+
+1. **Resource app** (OIDC web app representing this server). On the Machine
+   Assignments tab, edit the **Cross-app access (XAA)** card, enable it, and set
+   **Issuer URL** to `RUBRIK_MCP_ISSUER`.
+2. **Requesting app** (OIDC web app representing the AI client) with the
+   Authorization Code and Refresh Token grants.
+3. **AI agent** linked to the requesting app, with a resource connection to the
+   resource app. The client ID in the resource connection is the one from
+   `rubrik-mcp-xaa add-client`. Activate the agent.
+4. Assign your users to both apps.
+
+`examples/xaa_requesting_app.py` runs the whole flow from a laptop against a
+local server.
 
 ## What the token does not change
 
-The Okta token decides who may reach the MCP server. RSC API calls still use the
-server's configured RSC credential (`RSC_SERVICE_ACCOUNT_FILE` and so on), so
-every authenticated user acts with that service account's RSC permissions. Give
-it a least-privilege role. The gating policy (`mcp-policy.json`) and saved
-workflows are shared by every user of one server instance.
+Okta decides who may reach the MCP server. RSC API calls still use the server's
+configured RSC credential (`RSC_SERVICE_ACCOUNT_FILE` and so on), so every
+authenticated user acts with that service account's RSC permissions. Give it a
+least-privilege role. The gating policy (`mcp-policy.json`) and saved workflows
+are shared by every user of one server instance.

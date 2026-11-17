@@ -2705,7 +2705,7 @@ def _parse_args(argv: list[str] | None = None):
                         help="HTTP port (default 8000)")
     parser.add_argument(
         "--auth", choices=["okta", "none"], default=os.environ.get("RUBRIK_MCP_AUTH", "okta"),
-        help="HTTP auth mode: okta (default) validates Okta/XAA access tokens; "
+        help="HTTP auth mode: okta (default) runs the Okta Cross App Access flow; "
              "none is allowed only on a loopback bind address",
     )
     return parser.parse_args(argv)
@@ -2737,17 +2737,22 @@ def _configure_http(args) -> None:
         print(f"[rubrik] WARNING: HTTP transport on {args.host}:{args.port} with NO authentication",
               file=sys.stderr, flush=True)
     else:
-        cfg = http_auth.OktaAuthConfig.from_env()
+        cfg = http_auth.XaaConfig.from_env()
+        key = http_auth.load_or_create_signing_key()
+        authz = http_auth.XaaAuthorizationServer(
+            cfg, key, http_auth.ClientRegistry(), audit=audit_logger
+        )
         mcp.settings.auth = AuthSettings(
             issuer_url=cfg.issuer,
             resource_server_url=cfg.resource_url,
-            required_scopes=cfg.required_scopes or None,
-            # The verifier checks "aud" itself (RUBRIK_MCP_OKTA_AUDIENCE may differ
-            # from the resource URL), so skip the SDK's resource-URL match.
+            required_scopes=None,
+            # LocalTokenVerifier checks aud against the resource URL itself.
             validate_token_resource=False,
         )
-        mcp._token_verifier = http_auth.OktaTokenVerifier(cfg)
-        print(f"[rubrik] HTTP auth: Okta issuer {cfg.issuer}, audience {cfg.audience}",
+        mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key())
+        mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
+        mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
+        print(f"[rubrik] HTTP auth: Okta XAA, issuer {cfg.issuer}, trusting ID-JAGs from {cfg.okta_org}",
               file=sys.stderr, flush=True)
 
     if args.host not in _LOOPBACK_HOSTS:
@@ -2755,7 +2760,7 @@ def _configure_http(args) -> None:
         # loopback allowlist would reject. Allow the configured public host and
         # leave TLS and hostname policy to the proxy.
         allowed = [h.strip() for h in os.environ.get("RUBRIK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
-        resource = os.environ.get("RUBRIK_MCP_RESOURCE_URL", "")
+        resource = os.environ.get("RUBRIK_MCP_RESOURCE_URL", "") or os.environ.get("RUBRIK_MCP_ISSUER", "")
         if resource:
             from urllib.parse import urlparse
             netloc = urlparse(resource).netloc
