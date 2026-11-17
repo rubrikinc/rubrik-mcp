@@ -21,12 +21,15 @@ class _Key:
         self.key = key
 
 
-class _FakeJWKS:
-    def __init__(self, pub):
+class _FakeIssuerKeys:
+    """Stands in for OIDC discovery: one key per trusted issuer."""
+    def __init__(self, pub, issuers=None):
         self._pub = pub
+        self.calls = []
 
-    def get_signing_key_from_jwt(self, token):
-        return _Key(self._pub)
+    def signing_key(self, issuer, token):
+        self.calls.append(issuer)
+        return self._pub
 
 
 @pytest.fixture(scope="module")
@@ -58,14 +61,15 @@ def authz(env, okta_key, tmp_path):
     reg = http_auth.ClientRegistry(tmp_path / "clients.json")
     secret = reg.add(CLIENT)
     key = http_auth.load_or_create_signing_key(tmp_path)
-    server = http_auth.XaaAuthorizationServer(cfg, key, reg, okta_jwks=_FakeJWKS(okta_key.public_key()))
+    server = http_auth.XaaAuthorizationServer(cfg, key, reg, issuer_keys=_FakeIssuerKeys(okta_key.public_key()))
     return server, secret, key
 
 
 def _id_jag(priv, typ="oauth-id-jag+jwt", **overrides):
+    import uuid
     now = int(time.time())
     claims = {"iss": OKTA, "aud": ISSUER, "sub": "00u1", "client_id": CLIENT, "email": "u@example.com",
-              "scope": "rsc.read", "jti": "j1", "iat": now, "exp": now + 300}
+              "scope": "rsc.read", "jti": str(uuid.uuid4()), "iat": now, "exp": now + 300}
     claims.update(overrides)
     claims = {k: v for k, v in claims.items() if v is not None}
     return jwt.encode(claims, priv, algorithm="RS256", headers={"typ": typ, "kid": "k1"})
@@ -182,7 +186,8 @@ def test_config_validation():
     with pytest.raises(http_auth.AuthConfigError, match="https"):
         http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": "http://mcp.example.com", "RUBRIK_MCP_OKTA_ORG": OKTA})
     cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA})
-    assert cfg.resource_url == RESOURCE and cfg.okta_jwks_uri == f"{OKTA}/oauth2/v1/keys"
+    assert cfg.resource_url == RESOURCE and cfg.trusted_issuers == [OKTA]
+    assert http_auth.CLAUDE_CLIENT_ID in cfg.public_clients
 
 
 # --- server wiring -----------------------------------------------------------
@@ -207,7 +212,7 @@ def test_http_app_end_to_end(env, okta_key, tmp_path, monkeypatch):
     server._configure_http(server._parse_args(["--transport", "http"]))
     # Swap in the fake Okta JWKS on the registered /token handler's server object.
     handler = next(r for r in fresh._custom_starlette_routes if r.path == "/token").endpoint
-    handler.__self__._okta_jwks = _FakeJWKS(okta_key.public_key())
+    handler.__self__._issuer_keys = _FakeIssuerKeys(okta_key.public_key())
 
     with TestClient(fresh.streamable_http_app(), base_url="http://localhost:8000") as c:
         r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
@@ -246,3 +251,111 @@ def test_proxy_host_header_allowed(env, monkeypatch):
         # once a token gets past auth, so only check it is in the allowlist here.
         assert "mcp.example.com" in fresh.settings.transport_security.allowed_hosts
         assert "evil.example.com" not in fresh.settings.transport_security.allowed_hosts
+
+
+
+# --- items 1-4: replay, public clients, discovery, resource -----------------
+
+def test_replay_rejected(authz, okta_key):
+    server, secret, _ = authz
+    tok = _id_jag(okta_key)
+    server.redeem(_basic(CLIENT, secret), _form(tok))
+    with pytest.raises(http_auth.OAuthError, match="already used"):
+        server.redeem(_basic(CLIENT, secret), _form(tok))
+
+
+def test_missing_jti_rejected(authz, okta_key):
+    server, secret, _ = authz
+    with pytest.raises(http_auth.OAuthError) as e:
+        server.redeem(_basic(CLIENT, secret), _form(_id_jag(okta_key, jti=None)))
+    assert e.value.error == "invalid_grant"
+
+
+def test_claude_public_client(authz, okta_key):
+    server, _, _ = authz
+    cid = http_auth.CLAUDE_CLIENT_ID
+    out = server.redeem({}, _form(_id_jag(okta_key, client_id=cid), client_id=cid))
+    assert out["access_token"]
+
+
+def test_unknown_public_client_rejected(authz, okta_key):
+    server, _, _ = authz
+    with pytest.raises(http_auth.OAuthError) as e:
+        server.redeem({}, _form(_id_jag(okta_key, client_id="someone"), client_id="someone"))
+    assert e.value.error == "invalid_client"
+
+
+def test_registered_client_needs_secret(authz, okta_key):
+    server, _, _ = authz
+    with pytest.raises(http_auth.OAuthError) as e:
+        server.redeem({}, _form(_id_jag(okta_key), client_id=CLIENT))
+    assert e.value.error == "invalid_client"
+
+
+def test_extra_trusted_issuer(env, okta_key, tmp_path):
+    claude_iss = "https://identity.anthropic.com/issuers/abc"
+    cfg = http_auth.XaaConfig.from_env({**env, "RUBRIK_MCP_TRUSTED_ISSUERS": claude_iss})
+    reg = http_auth.ClientRegistry(tmp_path / "c.json")
+    keys = _FakeIssuerKeys(okta_key.public_key())
+    server = http_auth.XaaAuthorizationServer(cfg, http_auth.load_or_create_signing_key(tmp_path), reg, issuer_keys=keys)
+    cid = http_auth.CLAUDE_CLIENT_ID
+    server.redeem({}, _form(_id_jag(okta_key, iss=claude_iss, client_id=cid), client_id=cid))
+    assert keys.calls == [claude_iss]
+    # A prefix of a trusted issuer is not trusted.
+    with pytest.raises(http_auth.OAuthError, match="untrusted"):
+        server.redeem({}, _form(_id_jag(okta_key, iss=claude_iss + "x", client_id=cid), client_id=cid))
+
+
+def test_untrusted_issuer_never_fetches_keys(authz, okta_key):
+    server, secret, _ = authz
+    with pytest.raises(http_auth.OAuthError):
+        server.redeem(_basic(CLIENT, secret), _form(_id_jag(okta_key, iss="https://evil.example.com")))
+    assert server._issuer_keys.calls == []
+
+
+@pytest.mark.parametrize("resource,ok", [
+    (None, True), (RESOURCE, True), (ISSUER, True), (RESOURCE + "/", True),
+    ("https://other.example.com/mcp", False),
+])
+def test_resource_parameter(authz, okta_key, resource, ok):
+    server, secret, _ = authz
+    form = _form(_id_jag(okta_key))
+    if resource:
+        form["resource"] = resource
+    if ok:
+        assert server.redeem(_basic(CLIENT, secret), form)["access_token"]
+    else:
+        with pytest.raises(http_auth.OAuthError) as e:
+            server.redeem(_basic(CLIENT, secret), form)
+        assert e.value.error == "invalid_target"
+
+
+def test_resource_claim_checked(authz, okta_key):
+    server, secret, _ = authz
+    with pytest.raises(http_auth.OAuthError) as e:
+        server.redeem(_basic(CLIENT, secret), _form(_id_jag(okta_key, resource="https://other.example.com")))
+    assert e.value.error == "invalid_target"
+
+
+def test_metadata_advertises_public_client_auth(authz):
+    server, _, _ = authz
+    assert "none" in server.metadata()["token_endpoint_auth_methods_supported"]
+
+
+def test_issuer_keys_discovery_checks_issuer(monkeypatch):
+    import httpx
+
+    class _Resp:
+        def __init__(self, doc):
+            self._doc = doc
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return self._doc
+
+    monkeypatch.setattr(httpx, "get", lambda url, timeout: _Resp({"issuer": "https://other", "jwks_uri": "https://x/keys"}))
+    with pytest.raises(ValueError, match="does not match"):
+        http_auth.IssuerKeys()._jwks_client("https://idp.example.com")
+    monkeypatch.setattr(httpx, "get", lambda url, timeout: _Resp({"issuer": "https://idp.example.com", "jwks_uri": "http://x/keys"}))
+    with pytest.raises(ValueError, match="https jwks_uri"):
+        http_auth.IssuerKeys()._jwks_client("https://idp.example.com")

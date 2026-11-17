@@ -27,6 +27,12 @@ Configuration (environment):
     RUBRIK_MCP_SCOPES         Scopes this server grants, space/comma separated.
                               Default "rsc.read".
     RUBRIK_MCP_TOKEN_TTL      Access token lifetime in seconds. Default 900.
+    RUBRIK_MCP_TRUSTED_ISSUERS
+                              Extra trusted ID-JAG issuers, space/comma separated,
+                              e.g. a Claude-issued https://identity.anthropic.com/issuers/<id>.
+    RUBRIK_MCP_PUBLIC_CLIENTS Client IDs allowed with no secret (public clients),
+                              space/comma separated. Defaults to Claude's client ID
+                              metadata document URL.
 
 State in the config dir (``$RUBRIK_MCP_CONFIG_DIR``):
 
@@ -71,9 +77,15 @@ ID_JAG_TYP = "oauth-id-jag+jwt"
 # Only asymmetric algorithms: blocks "none" and HS256-with-public-key confusion.
 _OKTA_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512"]
 _ACCESS_TOKEN_ALG = "ES256"
-_LEEWAY_SECONDS = 30
+_LEEWAY_SECONDS = 30  # access tokens we issue ourselves
 _SIGNING_KEY_FILE = "xaa-signing-key.pem"
 _CLIENTS_FILE = "xaa-clients.json"
+# Claude presents its Client ID Metadata Document URL as client_id, as a public
+# client (no secret). Enterprise Managed Auth does not allow DCR, so the client
+# must be known in advance.
+CLAUDE_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
+# Anthropic's EMA guidance allows at most 60 seconds of clock skew.
+_MAX_SKEW = 60
 
 
 class AuthConfigError(ValueError):
@@ -84,6 +96,16 @@ class OAuthError(Exception):
     def __init__(self, error: str, description: str, status: int = 400):
         super().__init__(description)
         self.error, self.description, self.status = error, description, status
+
+
+# Scope vocabulary. rsc.read: read tools. rsc.write: write tools.
+# rsc.workflows.admin: save/delete org-shared workflows.
+SCOPE_READ, SCOPE_WRITE, SCOPE_WORKFLOWS_ADMIN = "rsc.read", "rsc.write", "rsc.workflows.admin"
+DEFAULT_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_WORKFLOWS_ADMIN)
+
+
+def _split(value: str | None) -> list[str]:
+    return [v for v in (value or "").replace(",", " ").split() if v]
 
 
 def _is_loopback_url(url: str) -> bool:
@@ -100,13 +122,14 @@ class XaaConfig:
     issuer: str
     okta_org: str
     resource_url: str
-    scopes: list[str] = field(default_factory=lambda: ["rsc.read"])
+    scopes: list[str] = field(default_factory=lambda: list(DEFAULT_SCOPES))
     token_ttl: int = 900
+    extra_issuers: list[str] = field(default_factory=list)
+    public_clients: list[str] = field(default_factory=lambda: [CLAUDE_CLIENT_ID])
 
     @property
-    def okta_jwks_uri(self) -> str:
-        # Org authorization server keys. Not /oauth2/default or any custom server.
-        return f"{self.okta_org}/oauth2/v1/keys"
+    def trusted_issuers(self) -> list[str]:
+        return [self.okta_org, *[i for i in self.extra_issuers if i != self.okta_org]]
 
     @property
     def token_endpoint(self) -> str:
@@ -131,14 +154,20 @@ class XaaConfig:
             )
         resource_url = (env.get("RUBRIK_MCP_RESOURCE_URL") or "").strip() or f"{issuer.rstrip('/')}/mcp"
         _check_url("RUBRIK_MCP_RESOURCE_URL", resource_url)
-        scopes = [s for s in (env.get("RUBRIK_MCP_SCOPES") or "rsc.read").replace(",", " ").split() if s]
+        scopes = _split(env.get("RUBRIK_MCP_SCOPES")) or list(DEFAULT_SCOPES)
         try:
             ttl = int(env.get("RUBRIK_MCP_TOKEN_TTL") or 900)
         except ValueError:
             raise AuthConfigError("RUBRIK_MCP_TOKEN_TTL must be an integer number of seconds")
         if not 60 <= ttl <= 3600:
             raise AuthConfigError("RUBRIK_MCP_TOKEN_TTL must be between 60 and 3600 seconds")
-        return cls(issuer=issuer, okta_org=okta_org, resource_url=resource_url, scopes=scopes, token_ttl=ttl)
+        extra = _split(env.get("RUBRIK_MCP_TRUSTED_ISSUERS"))
+        for i in extra:
+            _check_url("RUBRIK_MCP_TRUSTED_ISSUERS", i)
+        public = env.get("RUBRIK_MCP_PUBLIC_CLIENTS")
+        public_clients = _split(public) if public is not None else [CLAUDE_CLIENT_ID]
+        return cls(issuer=issuer, okta_org=okta_org, resource_url=resource_url, scopes=scopes,
+                   token_ttl=ttl, extra_issuers=extra, public_clients=public_clients)
 
 
 # ---------------------------------------------------------------------------
@@ -223,21 +252,83 @@ def _scope_list(value: Any) -> list[str]:
     return []
 
 
+class IssuerKeys:
+    """Signing keys for trusted ID-JAG issuers, found through OIDC discovery.
+
+    For each issuer: fetch <iss>/.well-known/openid-configuration, require its
+    "issuer" to equal iss exactly, then use only keys from its jwks_uri. Keys a
+    token names in its own header are never used. Clients are cached per
+    issuer; PyJWKClient refetches on an unknown kid, which covers rotation.
+    """
+
+    def __init__(self, timeout: float = 10):
+        self._timeout = timeout
+        self._clients: dict[str, jwt.PyJWKClient] = {}
+
+    def _jwks_client(self, issuer: str) -> jwt.PyJWKClient:
+        client = self._clients.get(issuer)
+        if client is None:
+            import httpx
+            r = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=self._timeout)
+            r.raise_for_status()
+            doc = r.json()
+            if doc.get("issuer") != issuer:
+                raise ValueError("discovery document issuer does not match the token issuer")
+            jwks_uri = doc.get("jwks_uri")
+            if not isinstance(jwks_uri, str) or not jwks_uri.startswith("https://"):
+                raise ValueError("discovery document has no https jwks_uri")
+            client = jwt.PyJWKClient(jwks_uri, cache_keys=True, lifespan=3600, timeout=self._timeout)
+            self._clients[issuer] = client
+        return client
+
+    def signing_key(self, issuer: str, token: str) -> Any:
+        return self._jwks_client(issuer).get_signing_key_from_jwt(token).key
+
+
+class ReplayCache:
+    """Remembers ID-JAG jti values until they expire, so each is redeemed once.
+
+    In memory, so it protects one process only. Multiple replicas behind a load
+    balancer need a shared store (e.g. Redis) with the same interface.
+    """
+
+    def __init__(self):
+        import threading
+        self._seen: dict[tuple[str, str], int] = {}
+        self._lock = threading.Lock()
+
+    def check_and_remember(self, issuer: str, jti: str, exp: int) -> bool:
+        now = int(time.time())
+        with self._lock:
+            if len(self._seen) > 1000:
+                self._seen = {k: v for k, v in self._seen.items() if v > now}
+            key = (issuer, jti)
+            if self._seen.get(key, 0) > now:
+                return False
+            self._seen[key] = exp + _MAX_SKEW
+            return True
+
+
 class XaaAuthorizationServer:
     def __init__(self, config: XaaConfig, signing_key: ec.EllipticCurvePrivateKey,
-                 clients: ClientRegistry, okta_jwks: Any | None = None, audit: logging.Logger | None = None):
+                 clients: ClientRegistry, issuer_keys: Any | None = None,
+                 audit: logging.Logger | None = None, replay: ReplayCache | None = None):
         self.config = config
         self._key = signing_key
         self._clients = clients
-        self._okta_jwks = okta_jwks or jwt.PyJWKClient(
-            config.okta_jwks_uri, cache_keys=True, lifespan=3600, timeout=10
-        )
+        self._issuer_keys = issuer_keys or IssuerKeys()
         self._audit = audit
+        self._replay = replay or ReplayCache()
 
-    # -- client authentication (client_secret_basic or client_secret_post) --
+    # -- client authentication --
 
     @staticmethod
-    def _client_credentials(headers: dict[str, str], form: dict[str, str]) -> tuple[str, str]:
+    def _client_credentials(headers: dict[str, str], form: dict[str, str]) -> tuple[str, str | None]:
+        """Return (client_id, secret). Secret is None for a public client.
+
+        Accepts client_secret_basic, client_secret_post, or a bare client_id
+        (public client, method "none").
+        """
         auth = headers.get("authorization", "")
         if auth.lower().startswith("basic "):
             try:
@@ -246,11 +337,21 @@ class XaaAuthorizationServer:
             except Exception:
                 raise OAuthError("invalid_client", "malformed Basic credentials", 401)
             return cid, sec
-        if form.get("client_id") and form.get("client_secret"):
-            return form["client_id"], form["client_secret"]
+        if form.get("client_id"):
+            return form["client_id"], form.get("client_secret") or None
         raise OAuthError("invalid_client", "client authentication required", 401)
 
-    # -- ID-JAG validation, in the order Okta's guide requires --
+    def _authenticate_client(self, client_id: str, secret: str | None) -> dict[str, Any]:
+        if secret is None:
+            if client_id in self.config.public_clients:
+                return {"public": True, "scopes": None}
+            raise OAuthError("invalid_client", "client secret required for this client", 401)
+        client = self._clients.authenticate(client_id, secret)
+        if client is None:
+            raise OAuthError("invalid_client", "unknown client or bad secret", 401)
+        return client
+
+    # -- ID-JAG validation, in the order Okta's and Anthropic's guides require --
 
     def _validate_id_jag(self, assertion: str, client_id: str) -> dict[str, Any]:
         try:
@@ -258,42 +359,58 @@ class XaaAuthorizationServer:
             unverified = jwt.decode(assertion, options={"verify_signature": False})
         except jwt.PyJWTError:
             raise OAuthError("invalid_grant", "assertion is not a JWT")
-        # 1. Bind the issuer before touching keys, so a token signed by some
-        #    other IdP's keys can never be checked against our trusted JWKS.
-        if unverified.get("iss") != self.config.okta_org:
+        # 1. Issuer: exact string match against the trusted list, before any
+        #    key fetch, so another IdP's keys are never consulted.
+        iss = unverified.get("iss")
+        if not isinstance(iss, str) or iss not in self.config.trusted_issuers:
             raise OAuthError("invalid_grant", "untrusted issuer")
-        # 3. typ header.
+        # 4. typ header.
         if header.get("typ") != ID_JAG_TYP:
             raise OAuthError("invalid_grant", f"typ must be {ID_JAG_TYP}")
-        # 2, 4. Signature, aud, exp, iss.
+        # 2, 3, 5, 8. Keys via discovery; signature; aud; exp/iat/nbf.
         try:
-            key = self._okta_jwks.get_signing_key_from_jwt(assertion)
+            key = self._issuer_keys.signing_key(iss, assertion)
+        except Exception as exc:
+            logger.warning("key lookup for %s failed: %s", iss, exc)
+            raise OAuthError("invalid_grant", "could not verify assertion signature")
+        try:
             claims = jwt.decode(
-                assertion, key.key, algorithms=_OKTA_ALGORITHMS,
-                audience=self.config.issuer, issuer=self.config.okta_org,
-                leeway=_LEEWAY_SECONDS, options={"require": ["exp", "iat", "iss", "aud", "sub", "client_id"]},
+                assertion, key, algorithms=_OKTA_ALGORITHMS,
+                audience=self.config.issuer, issuer=iss, leeway=_MAX_SKEW,
+                options={"require": ["exp", "iat", "iss", "aud", "sub", "client_id", "jti"]},
             )
         except jwt.PyJWTError as exc:
             raise OAuthError("invalid_grant", f"assertion rejected: {exc}")
-        except Exception as exc:
-            logger.warning("Okta key lookup failed: %s", exc)
-            raise OAuthError("invalid_grant", "could not verify assertion signature")
-        # 5. client_id must be the authenticated client.
+        if int(claims["iat"]) > int(time.time()) + _MAX_SKEW:
+            raise OAuthError("invalid_grant", "assertion issued in the future")
+        # 6. Client.
         if claims.get("client_id") != client_id:
             raise OAuthError("invalid_grant", "assertion was not issued to this client")
+        # 9. Replay: each jti from an issuer is accepted once.
+        if not self._replay.check_and_remember(iss, str(claims["jti"]), int(claims["exp"])):
+            raise OAuthError("invalid_grant", "assertion already used")
         return claims
+
+    def _check_resource(self, form: dict[str, str], claims: dict[str, Any]) -> None:
+        """Accept a request with or without resource; when present, it must be ours."""
+        ours = {self.config.resource_url.rstrip("/"), self.config.issuer.rstrip("/")}
+        values = [form["resource"]] if form.get("resource") else []
+        claim = claims.get("resource")
+        values += claim if isinstance(claim, list) else ([claim] if claim else [])
+        for v in values:
+            if str(v).rstrip("/") not in ours:
+                raise OAuthError("invalid_target", f"resource {v!r} is not served here")
 
     def redeem(self, headers: dict[str, str], form: dict[str, str]) -> dict[str, Any]:
         if form.get("grant_type") != GRANT_JWT_BEARER:
             raise OAuthError("unsupported_grant_type", f"only {GRANT_JWT_BEARER} is supported")
         client_id, secret = self._client_credentials(headers, form)
-        client = self._clients.authenticate(client_id, secret)
-        if client is None:
-            raise OAuthError("invalid_client", "unknown client or bad secret", 401)
+        client = self._authenticate_client(client_id, secret)
         assertion = form.get("assertion")
         if not assertion:
             raise OAuthError("invalid_request", "assertion is required")
         claims = self._validate_id_jag(assertion, client_id)
+        self._check_resource(form, claims)
 
         # Grant the intersection of: what the ID-JAG carries, what the client
         # asked for (if it asked), what this client may have, what we offer.
@@ -324,7 +441,8 @@ class XaaAuthorizationServer:
             self._audit.info(json.dumps({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "event": "xaa_token_issued",
                 "sub": claims["sub"], "email": claims.get("email"), "client_id": client_id,
-                "scope": scope, "id_jag_jti": claims.get("jti"), "act": claims.get("act"),
+                "idp_iss": claims["iss"], "scope": scope, "id_jag_jti": claims.get("jti"),
+                "act": claims.get("act"),
             }))
         # No refresh_token, by design.
         return {"access_token": access, "token_type": "Bearer", "expires_in": self.config.token_ttl, "scope": scope}
@@ -340,7 +458,7 @@ class XaaAuthorizationServer:
         body = (await request.body()).decode()
         form = {k: v[0] for k, v in parse_qs(body, keep_blank_values=True).items()}
         try:
-            # Okta key fetch is blocking I/O on a cache miss.
+            # Issuer discovery and key fetch are blocking I/O on a cache miss.
             result = await anyio.to_thread.run_sync(self.redeem, dict(request.headers), form)
         except OAuthError as exc:
             if self._audit:
@@ -361,7 +479,8 @@ class XaaAuthorizationServer:
             "token_endpoint": self.config.token_endpoint,
             "grant_types_supported": [GRANT_JWT_BEARER],
             "authorization_grant_profiles_supported": [PROFILE_ID_JAG],
-            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            # "none" lets Claude present its client ID metadata document as a public client.
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "scopes_supported": self.config.scopes,
         }
 
@@ -374,11 +493,12 @@ class XaaAuthorizationServer:
 # ---------------------------------------------------------------------------
 
 class LocalTokenVerifier(TokenVerifier):
-    """Verify access tokens this server issued."""
+    """Verify access tokens this server issued. Rejections go to the audit log."""
 
-    def __init__(self, config: XaaConfig, public_key: Any):
+    def __init__(self, config: XaaConfig, public_key: Any, audit: logging.Logger | None = None):
         self._config = config
         self._pub = public_key
+        self._audit = audit
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
@@ -389,6 +509,16 @@ class LocalTokenVerifier(TokenVerifier):
             )
         except jwt.PyJWTError as exc:
             logger.info("rejected bearer token: %s", exc)
+            if self._audit:
+                # Unverified sub, for correlation only.
+                try:
+                    hint = jwt.decode(token, options={"verify_signature": False}).get("sub")
+                except Exception:
+                    hint = None
+                self._audit.info(json.dumps({
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "event": "bearer_token_rejected", "reason": str(exc)[:200], "unverified_sub": hint,
+                }))
             return None
         return AccessToken(
             token=token, client_id=str(claims["client_id"]), scopes=_scope_list(claims.get("scope")),

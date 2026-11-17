@@ -26,6 +26,7 @@ User workflows (loaded from ~/.config/rubrik-mcp/workflows/ or $RUBRIK_MCP_CONFI
   - rsc_delete_workflow     — remove a workflow
 """
 
+import contextvars
 import functools
 import inspect
 import json
@@ -138,49 +139,118 @@ class PolicyDenied(PermissionError):
     """Raised when the operator's gating policy turns off a mode of a tool."""
 
 
+# Per-call audit detail a tool can add (e.g. the RSC operation it ran). Set by
+# the tool during the call and read by audit_tool when the call ends.
+_audit_detail: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar("rubrik_audit_detail", default=None)
+# Set by _call_tool_with_audit; audit_tool marks it so a rejection logged there
+# isn't logged twice.
+_tool_entered: "contextvars.ContextVar[dict | None]" = contextvars.ContextVar("rubrik_tool_entered", default=None)
+
+
+def _note_audit(**fields: Any) -> None:
+    """Attach extra fields to the current tool call's audit entry."""
+    detail = _audit_detail.get()
+    if detail is not None:
+        detail.update({k: v for k, v in fields.items() if v is not None})
+
+
+def _caller_fields() -> dict[str, Any]:
+    """Who is calling, over authenticated HTTP. Empty on stdio."""
+    token = get_access_token()
+    if token is None:
+        return {}
+    fields: dict[str, Any] = {"sub": token.subject, "client_id": token.client_id,
+                              "scopes": token.scopes}
+    for k in ("email", "idp_iss"):
+        if token.claims and token.claims.get(k):
+            fields[k] = token.claims[k]
+    return fields
+
+
+class ScopeError(PermissionError):
+    """Raised when the caller's token lacks a scope a tool needs."""
+
+
+def _require_scope(scope: str) -> None:
+    """Over authenticated HTTP, require the scope on the caller's token.
+
+    No-op on stdio (no token): the local user is the only caller there, and the
+    gating policy plus the service account bound what they can do.
+    """
+    token = get_access_token()
+    if token is not None and scope not in token.scopes:
+        raise ScopeError(f"this action needs the {scope} scope, which your access token does not carry")
+
+
 def audit_tool(func):
-    """Decorator that records per-invocation timing and status to the audit log."""
-    def _emit(name: str, status: str, start: float) -> None:
+    """Decorator that records per-invocation timing, caller, and status to the audit log."""
+    def _emit(name: str, status: str, start: float, detail: dict) -> None:
         duration_ms = round((time.monotonic() - start) * 1000)
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "tool": name,
             "status": status,
             "duration_ms": duration_ms,
+            **_caller_fields(),
+            **detail,
         }
-        # Over authenticated HTTP, record who made the call. Absent on stdio.
-        token = get_access_token()
-        if token is not None:
-            entry["sub"] = token.subject
-            entry["client_id"] = token.client_id
-        audit_logger.info(json.dumps(entry))
+        audit_logger.info(json.dumps(entry, default=str))
+
+    def _status(exc: BaseException) -> str:
+        return "denied" if isinstance(exc, (ScopeError, PolicyDenied)) else "error"
 
     if inspect.iscoroutinefunction(func):
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
             start = time.monotonic()
             status = "ok"
+            detail: dict = {}
+            token = _audit_detail.set(detail)
+            entered = _tool_entered.get()
+            if entered is not None:
+                entered["value"] = True
             try:
+                _require_scope(_tool_scope(func.__name__))
                 return _attach_admin_pat_warning(await func(*args, **kwargs))
             except Exception as exc:
-                status = "denied" if isinstance(exc, PolicyDenied) else "error"
+                status = _status(exc)
+                detail.setdefault("error", str(exc)[:300])
                 raise
             finally:
-                _emit(func.__name__, status, start)
+                _audit_detail.reset(token)
+                _emit(func.__name__, status, start, detail)
         return async_wrapper
     else:
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
             start = time.monotonic()
             status = "ok"
+            detail: dict = {}
+            token = _audit_detail.set(detail)
+            entered = _tool_entered.get()
+            if entered is not None:
+                entered["value"] = True
             try:
+                _require_scope(_tool_scope(func.__name__))
                 return _attach_admin_pat_warning(func(*args, **kwargs))
             except Exception as exc:
-                status = "denied" if isinstance(exc, PolicyDenied) else "error"
+                status = _status(exc)
+                detail.setdefault("error", str(exc)[:300])
                 raise
             finally:
-                _emit(func.__name__, status, start)
+                _audit_detail.reset(token)
+                _emit(func.__name__, status, start, detail)
         return sync_wrapper
+
+
+def _tool_scope(name: str) -> str:
+    """Scope a tool needs over HTTP. Writes need rsc.write; workflow changes
+    need rsc.workflows.admin; everything else needs rsc.read."""
+    if name in policy.WRITE_TOOL_NAMES:
+        return "rsc.write"
+    if name in ("rsc_save_workflow", "rsc_delete_workflow"):
+        return "rsc.workflows.admin"
+    return "rsc.read"
 
 
 # Loaded gating policy. Set in main() via policy.load(); until then, gating
@@ -376,6 +446,17 @@ def _credentials_error_message(exc: Exception) -> str:
     return f"RSC credentials could not be loaded: {_credentials_reason(exc)}. " + _CREDENTIAL_SETUP_HINT
 
 
+def _service_account_for_caller() -> str | None:
+    """Over HTTP, a caller without rsc.write uses the read-only service account
+    when one is configured, so RSC itself refuses writes even if a scope check
+    in this server were bypassed. None means the default credential."""
+    token = get_access_token()
+    if token is None or "rsc.write" in token.scopes:
+        return None
+    read_sa = os.environ.get("RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE")
+    return os.path.expanduser(read_sa) if read_sa else None
+
+
 def _mcp_rsc_client() -> RSCClient:
     """Construct an RSCClient that identifies this MCP (and its client app) to RSC.
 
@@ -383,12 +464,15 @@ def _mcp_rsc_client() -> RSCClient:
     be loaded, so the agent can tell the user how to connect.
     """
     client_app = _mcp_client_app()
+    sa_file = _service_account_for_caller()
+    kwargs: dict[str, Any] = {"product": _MCP_PRODUCT, "product_version": _mcp_version()}
+    if sa_file:
+        kwargs["service_account_file"] = sa_file
+        _note_audit(rsc_credential="read_only")
     try:
         if client_app:
-            return _MCPRSCClient(
-                product=_MCP_PRODUCT, product_version=_mcp_version(), client_app=client_app
-            )
-        return RSCClient(product=_MCP_PRODUCT, product_version=_mcp_version())
+            return _MCPRSCClient(client_app=client_app, **kwargs)
+        return RSCClient(**kwargs)
     except _CREDENTIAL_ERRORS as exc:
         raise ToolError(_credentials_error_message(exc)) from exc
 
@@ -579,6 +663,35 @@ mcp = FastMCP(
     "rubrik",
     instructions=_BASE_INSTRUCTIONS,
 )
+
+
+_sdk_call_tool = mcp.call_tool
+
+
+async def _call_tool_with_audit(name: str, arguments: dict[str, Any]):
+    """Log tool calls the SDK rejects before the tool runs (unknown tool, bad
+    arguments). Calls that reach the tool are logged by audit_tool instead."""
+    entered = {"value": False}
+    _tool_entered.set(entered)
+    start = time.monotonic()
+    try:
+        return await _sdk_call_tool(name, arguments)
+    except Exception as exc:
+        if not entered["value"]:
+            audit_logger.info(json.dumps({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "tool": name,
+                "status": "rejected",
+                "duration_ms": round((time.monotonic() - start) * 1000),
+                **_caller_fields(),
+                "error": str(exc)[:300],
+            }, default=str))
+        raise
+
+
+mcp.call_tool = _call_tool_with_audit
+# Re-register the low-level handler so it dispatches through the wrapper above.
+mcp._mcp_server.call_tool(validate_input=False)(_call_tool_with_audit)
 
 # ---------------------------------------------------------------------------
 # Workflow engine
@@ -2177,6 +2290,7 @@ def rsc_execute_operation(
     operation = re.sub(r'\s+', ' ', operation).strip()
 
     if _is_mutation(operation):
+        _note_audit(outcome="mutation_blocked")
         return {
             "error": "mutation_blocked",
             "blocked_operation": operation,
@@ -2201,8 +2315,10 @@ def rsc_execute_operation(
             ),
         }
 
+    _note_audit(rsc_fields=root_fields)
     blocked = [f for f in root_fields if not _get_policy().query_allowed(f)]
     if blocked:
+        _note_audit(outcome="query_blocked_by_policy")
         print(f"[rubrik] query blocked by policy: {blocked}", file=sys.stderr, flush=True)
         return {
             "error": "query_blocked_by_policy",
@@ -2323,8 +2439,19 @@ _TOOL_REGISTRY.update({
 # we look the function up by name in this module. Adding a new write tool is a
 # one-list edit (add the name to policy.WRITE_TOOL_NAMES); if a listed name has
 # no matching function this raises AttributeError at import — loud, immediate.
+def _scope_guarded(fn: Any, scope: str) -> Any:
+    """Wrap a tool function so it checks a scope on every call, including calls
+    the workflow engine makes on a workflow step's behalf."""
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        _require_scope(scope)
+        return fn(*args, **kwargs)
+    return guarded
+
+
 _WRITE_TOOLS: dict[str, Any] = {
-    name: getattr(sys.modules[__name__], name) for name in policy.WRITE_TOOL_NAMES
+    name: _scope_guarded(getattr(sys.modules[__name__], name), "rsc.write")
+    for name in policy.WRITE_TOOL_NAMES
 }
 
 
@@ -2749,7 +2876,7 @@ def _configure_http(args) -> None:
             # LocalTokenVerifier checks aud against the resource URL itself.
             validate_token_resource=False,
         )
-        mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key())
+        mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger)
         mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
         mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
         print(f"[rubrik] HTTP auth: Okta XAA, issuer {cfg.issuer}, trusting ID-JAGs from {cfg.okta_org}",
