@@ -132,7 +132,7 @@ def test_main_warns_on_stderr_before_seeding(fake_home, audit_log, monkeypatch, 
     monkeypatch.setattr(server, "_check_schema_sync", lambda: None)
     monkeypatch.setattr(server, "_load_workflows", lambda: None)
     monkeypatch.setattr(server.mcp, "run", lambda *a, **k: None)
-    server.main()
+    server.main([])
     captured = capsys.readouterr()
     assert "moved from ~/.rubrik" in captured.err
     assert "moved from ~/.rubrik" not in captured.out
@@ -141,7 +141,7 @@ def test_main_warns_on_stderr_before_seeding(fake_home, audit_log, monkeypatch, 
     records = [json.loads(line) for line in audit_log.read_text().splitlines()]
     assert [r["event"] for r in records] == ["legacy_config_notice"]
     # second start: new policy now exists, so no repeat notice
-    server.main()
+    server.main([])
     assert "moved from ~/.rubrik" not in capsys.readouterr().err
     assert len(audit_log.read_text().splitlines()) == 1
 

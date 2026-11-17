@@ -43,6 +43,7 @@ from typing import Any
 from graphql import parse, GraphQLSyntaxError
 from graphql.language import ast as gql_ast
 
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -141,12 +142,18 @@ def audit_tool(func):
     """Decorator that records per-invocation timing and status to the audit log."""
     def _emit(name: str, status: str, start: float) -> None:
         duration_ms = round((time.monotonic() - start) * 1000)
-        audit_logger.info(json.dumps({
+        entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "tool": name,
             "status": status,
             "duration_ms": duration_ms,
-        }))
+        }
+        # Over authenticated HTTP, record who made the call. Absent on stdio.
+        token = get_access_token()
+        if token is not None:
+            entry["sub"] = token.subject
+            entry["client_id"] = token.client_id
+        audit_logger.info(json.dumps(entry))
 
     if inspect.iscoroutinefunction(func):
         @functools.wraps(func)
@@ -2684,8 +2691,93 @@ def _warn_legacy_config() -> None:
     }))
 
 
-def main():
+def _parse_args(argv: list[str] | None = None):
+    import argparse
+    parser = argparse.ArgumentParser(prog="rubrik-mcp", description="Rubrik Security Cloud MCP server")
+    parser.add_argument(
+        "--transport", choices=["stdio", "http"],
+        default=os.environ.get("RUBRIK_MCP_TRANSPORT", "stdio"),
+        help="stdio (default) for a locally launched server; http for streamable HTTP",
+    )
+    parser.add_argument("--host", default=os.environ.get("RUBRIK_MCP_HOST", "127.0.0.1"),
+                        help="HTTP bind address (default 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("RUBRIK_MCP_PORT", "8000")),
+                        help="HTTP port (default 8000)")
+    parser.add_argument(
+        "--auth", choices=["okta", "none"], default=os.environ.get("RUBRIK_MCP_AUTH", "okta"),
+        help="HTTP auth mode: okta (default) validates Okta/XAA access tokens; "
+             "none is allowed only on a loopback bind address",
+    )
+    return parser.parse_args(argv)
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _configure_http(args) -> None:
+    """Apply HTTP transport and auth settings to the FastMCP instance.
+
+    Fails closed: an unauthenticated HTTP server is allowed only on loopback, and
+    Okta mode refuses to start without a complete configuration.
+    """
+    from mcp.server.auth.settings import AuthSettings
+    from mcp.server.transport_security import TransportSecuritySettings
+    from rubrik import http_auth
+
+    mcp.settings.host = args.host
+    mcp.settings.port = args.port
+    # Stateless: no server-side session state to pin a client to one replica.
+    mcp.settings.stateless_http = True
+
+    if args.auth == "none":
+        if args.host not in _LOOPBACK_HOSTS:
+            raise http_auth.AuthConfigError(
+                f"--auth none is allowed only with a loopback --host (got {args.host!r})"
+            )
+        print(f"[rubrik] WARNING: HTTP transport on {args.host}:{args.port} with NO authentication",
+              file=sys.stderr, flush=True)
+    else:
+        cfg = http_auth.OktaAuthConfig.from_env()
+        mcp.settings.auth = AuthSettings(
+            issuer_url=cfg.issuer,
+            resource_server_url=cfg.resource_url,
+            required_scopes=cfg.required_scopes or None,
+            # The verifier checks "aud" itself (RUBRIK_MCP_OKTA_AUDIENCE may differ
+            # from the resource URL), so skip the SDK's resource-URL match.
+            validate_token_resource=False,
+        )
+        mcp._token_verifier = http_auth.OktaTokenVerifier(cfg)
+        print(f"[rubrik] HTTP auth: Okta issuer {cfg.issuer}, audience {cfg.audience}",
+              file=sys.stderr, flush=True)
+
+    if args.host not in _LOOPBACK_HOSTS:
+        # Behind a proxy the Host header is the public name, which the SDK's
+        # loopback allowlist would reject. Allow the configured public host and
+        # leave TLS and hostname policy to the proxy.
+        allowed = [h.strip() for h in os.environ.get("RUBRIK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+        resource = os.environ.get("RUBRIK_MCP_RESOURCE_URL", "")
+        if resource:
+            from urllib.parse import urlparse
+            netloc = urlparse(resource).netloc
+            if netloc:
+                allowed.append(netloc)
+        mcp.settings.transport_security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=bool(allowed),
+            allowed_hosts=allowed,
+            allowed_origins=[f"https://{h}" for h in allowed],
+        )
+
+
+def main(argv: list[str] | None = None):
+    args = _parse_args(argv)
     print("[rubrik] starting", file=sys.stderr, flush=True)
+    if args.transport == "http":
+        from rubrik import http_auth
+        try:
+            _configure_http(args)
+        except http_auth.AuthConfigError as exc:
+            print(f"[rubrik] FATAL: HTTP auth configuration: {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
     global _POLICY
     _warn_legacy_config()
     try:
@@ -2742,7 +2834,12 @@ def main():
         _check_schema_sync()
         _check_admin_pat()
     _load_workflows()
-    mcp.run()
+    if args.transport == "http":
+        print(f"[rubrik] serving streamable HTTP on http://{args.host}:{args.port}"
+              f"{mcp.settings.streamable_http_path}", file=sys.stderr, flush=True)
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run()
 
 
 if __name__ == "__main__":
