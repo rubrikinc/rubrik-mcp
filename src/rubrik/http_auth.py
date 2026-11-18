@@ -21,15 +21,19 @@ Configuration (environment):
     RUBRIK_MCP_ISSUER         This server's issuer URL, e.g. https://mcp.example.com.
                               Must exactly match the Issuer URL set on the
                               resource app in Okta (it becomes the ID-JAG ``aud``).
-    RUBRIK_MCP_OKTA_ORG       Okta org URL, e.g. https://integrator-123456.okta.com.
-                              ID-JAGs come from the org authorization server.
+    RUBRIK_MCP_TRUSTED_ISSUERS
+                              The identity providers whose ID-JAGs this server
+                              accepts, space/comma separated, each exactly as it
+                              appears in the ID-JAG "iss" claim. For Okta this is
+                              the org URL, e.g. https://acme.okta.com (the org
+                              authorization server, not a custom one). A
+                              Claude-issued issuer looks like
+                              https://identity.anthropic.com/issuers/<id>.
+                              RUBRIK_MCP_OKTA_ORG is accepted as an older name.
     RUBRIK_MCP_RESOURCE_URL   MCP endpoint URL. Defaults to <issuer>/mcp.
     RUBRIK_MCP_SCOPES         Scopes this server grants, space/comma separated.
                               Default "rsc.read".
     RUBRIK_MCP_TOKEN_TTL      Access token lifetime in seconds. Default 900.
-    RUBRIK_MCP_TRUSTED_ISSUERS
-                              Extra trusted ID-JAG issuers, space/comma separated,
-                              e.g. a Claude-issued https://identity.anthropic.com/issuers/<id>.
     RUBRIK_MCP_PUBLIC_CLIENTS Client IDs allowed with no secret (public clients),
                               space/comma separated. Defaults to Claude's client ID
                               metadata document URL.
@@ -108,6 +112,12 @@ def _split(value: str | None) -> list[str]:
     return [v for v in (value or "").replace(",", " ").split() if v]
 
 
+def _is_okta_host(url: str) -> bool:
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith((".okta.com", ".oktapreview.com", ".okta-emea.com"))
+
+
 def _is_loopback_url(url: str) -> bool:
     return url.startswith(("http://localhost", "http://127.0.0.1", "http://[::1]"))
 
@@ -120,16 +130,11 @@ def _check_url(name: str, value: str) -> None:
 @dataclass(frozen=True)
 class XaaConfig:
     issuer: str
-    okta_org: str
+    trusted_issuers: list[str]
     resource_url: str
     scopes: list[str] = field(default_factory=lambda: list(DEFAULT_SCOPES))
     token_ttl: int = 900
-    extra_issuers: list[str] = field(default_factory=list)
     public_clients: list[str] = field(default_factory=lambda: [CLAUDE_CLIENT_ID])
-
-    @property
-    def trusted_issuers(self) -> list[str]:
-        return [self.okta_org, *[i for i in self.extra_issuers if i != self.okta_org]]
 
     @property
     def token_endpoint(self) -> str:
@@ -141,17 +146,22 @@ class XaaConfig:
         # The issuer is compared byte-for-byte with the ID-JAG aud, so keep it
         # exactly as configured apart from surrounding whitespace.
         issuer = (env.get("RUBRIK_MCP_ISSUER") or "").strip()
-        okta_org = (env.get("RUBRIK_MCP_OKTA_ORG") or "").strip().rstrip("/")
-        missing = [n for n, v in (("RUBRIK_MCP_ISSUER", issuer), ("RUBRIK_MCP_OKTA_ORG", okta_org)) if not v]
+        trusted = _split(env.get("RUBRIK_MCP_TRUSTED_ISSUERS"))
+        legacy = (env.get("RUBRIK_MCP_OKTA_ORG") or "").strip().rstrip("/")
+        if legacy and legacy not in trusted:
+            trusted.append(legacy)
+        missing = [n for n, v in (("RUBRIK_MCP_ISSUER", issuer), ("RUBRIK_MCP_TRUSTED_ISSUERS", trusted)) if not v]
         if missing:
             raise AuthConfigError(f"missing required setting(s): {', '.join(missing)}")
         _check_url("RUBRIK_MCP_ISSUER", issuer)
-        _check_url("RUBRIK_MCP_OKTA_ORG", okta_org)
-        if "/oauth2/" in okta_org:
-            raise AuthConfigError(
-                "RUBRIK_MCP_OKTA_ORG must be the bare org URL (https://<org>.okta.com); "
-                "ID-JAGs come from the org authorization server, not a custom one"
-            )
+        for t in trusted:
+            _check_url("RUBRIK_MCP_TRUSTED_ISSUERS", t)
+            if _is_okta_host(t) and "/oauth2/" in t:
+                raise AuthConfigError(
+                    f"trusted issuer {t!r} is an Okta custom authorization server; Okta issues "
+                    "ID-JAGs from the org authorization server, so use the bare org URL "
+                    "(https://<org>.okta.com)"
+                )
         resource_url = (env.get("RUBRIK_MCP_RESOURCE_URL") or "").strip() or f"{issuer.rstrip('/')}/mcp"
         _check_url("RUBRIK_MCP_RESOURCE_URL", resource_url)
         scopes = _split(env.get("RUBRIK_MCP_SCOPES")) or list(DEFAULT_SCOPES)
@@ -161,13 +171,10 @@ class XaaConfig:
             raise AuthConfigError("RUBRIK_MCP_TOKEN_TTL must be an integer number of seconds")
         if not 60 <= ttl <= 3600:
             raise AuthConfigError("RUBRIK_MCP_TOKEN_TTL must be between 60 and 3600 seconds")
-        extra = _split(env.get("RUBRIK_MCP_TRUSTED_ISSUERS"))
-        for i in extra:
-            _check_url("RUBRIK_MCP_TRUSTED_ISSUERS", i)
         public = env.get("RUBRIK_MCP_PUBLIC_CLIENTS")
         public_clients = _split(public) if public is not None else [CLAUDE_CLIENT_ID]
-        return cls(issuer=issuer, okta_org=okta_org, resource_url=resource_url, scopes=scopes,
-                   token_ttl=ttl, extra_issuers=extra, public_clients=public_clients)
+        return cls(issuer=issuer, trusted_issuers=trusted, resource_url=resource_url, scopes=scopes,
+                   token_ttl=ttl, public_clients=public_clients)
 
 
 # ---------------------------------------------------------------------------

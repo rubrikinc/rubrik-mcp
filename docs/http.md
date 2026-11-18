@@ -16,7 +16,7 @@ the server itself speaks plain HTTP.
 | `--transport` | `RUBRIK_MCP_TRANSPORT` | `stdio` |
 | `--host` | `RUBRIK_MCP_HOST` | `127.0.0.1` |
 | `--port` | `RUBRIK_MCP_PORT` | `8000` |
-| `--auth` | `RUBRIK_MCP_AUTH` | `okta` |
+| `--auth` | `RUBRIK_MCP_AUTH` | `xaa` |
 
 ## Authentication: Okta Cross App Access
 
@@ -46,7 +46,7 @@ every AI client runs inside your network, the server can use a private hostname.
 | Variable | Required | Meaning |
 |----------|----------|---------|
 | `RUBRIK_MCP_ISSUER` | yes | This server's issuer URL, e.g. `https://mcp.acme.com`. Must match the **Issuer URL** on the resource app in Okta exactly, including any trailing slash. Okta does not let you change it without resetting the connection. |
-| `RUBRIK_MCP_OKTA_ORG` | yes | Your Okta org URL, e.g. `https://acme.okta.com`. Not a custom authorization server. |
+| `RUBRIK_MCP_TRUSTED_ISSUERS` | yes | The identity providers whose identity assertions (ID-JAGs) the server accepts, space- or comma-separated, each exactly as it appears in the assertion's `iss` claim. For Okta, this is your org URL, e.g. `https://acme.okta.com`, not a custom authorization server. `RUBRIK_MCP_OKTA_ORG` still works as an older name. |
 | `RUBRIK_MCP_RESOURCE_URL` | no | The MCP endpoint URL. Defaults to `<issuer>/mcp`. |
 | `RUBRIK_MCP_SCOPES` | no | Scopes the server grants. Default `rsc.read`. |
 | `RUBRIK_MCP_TOKEN_TTL` | no | Access token lifetime in seconds, 60 to 3600. Default 900. |

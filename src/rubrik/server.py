@@ -2831,8 +2831,9 @@ def _parse_args(argv: list[str] | None = None):
     parser.add_argument("--port", type=int, default=int(os.environ.get("RUBRIK_MCP_PORT", "8000")),
                         help="HTTP port (default 8000)")
     parser.add_argument(
-        "--auth", choices=["okta", "none"], default=os.environ.get("RUBRIK_MCP_AUTH", "okta"),
-        help="HTTP auth mode: okta (default) runs the Okta Cross App Access flow; "
+        "--auth", choices=["xaa", "okta", "none"], default=os.environ.get("RUBRIK_MCP_AUTH", "xaa"),
+        help="HTTP auth mode: xaa (default) accepts identity assertions (ID-JAG) from the "
+             "trusted identity providers, e.g. Okta Cross App Access; okta is an older name for xaa; "
              "none is allowed only on a loopback bind address",
     )
     return parser.parse_args(argv)
@@ -2879,7 +2880,7 @@ def _configure_http(args) -> None:
         mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger)
         mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
         mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
-        print(f"[rubrik] HTTP auth: Okta XAA, issuer {cfg.issuer}, trusting ID-JAGs from {cfg.okta_org}",
+        print(f"[rubrik] HTTP auth: XAA, issuer {cfg.issuer}, trusting ID-JAGs from {', '.join(cfg.trusted_issuers)}",
               file=sys.stderr, flush=True)
 
     # Behind a TLS proxy the Host header is the public name, which the SDK's

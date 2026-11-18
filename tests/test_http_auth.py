@@ -52,7 +52,7 @@ def _isolated_audit_log(monkeypatch, tmp_path):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("RUBRIK_MCP_CONFIG_DIR", str(tmp_path))
-    return {"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA}
+    return {"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA}
 
 
 @pytest.fixture
@@ -180,12 +180,14 @@ def test_client_registry_hashes_secret(tmp_path):
 
 def test_config_validation():
     with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_ISSUER"):
-        http_auth.XaaConfig.from_env({"RUBRIK_MCP_OKTA_ORG": OKTA})
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
     with pytest.raises(http_auth.AuthConfigError, match="org authorization server"):
-        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA + "/oauth2/default"})
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA + "/oauth2/default"})
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_TRUSTED_ISSUERS"):
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER})
     with pytest.raises(http_auth.AuthConfigError, match="https"):
-        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": "http://mcp.example.com", "RUBRIK_MCP_OKTA_ORG": OKTA})
-    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA})
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": "http://mcp.example.com", "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
     assert cfg.resource_url == RESOURCE and cfg.trusted_issuers == [OKTA]
     assert http_auth.CLAUDE_CLIENT_ID in cfg.public_clients
 
@@ -240,7 +242,7 @@ def test_proxy_host_header_allowed(env, monkeypatch):
     from rubrik import server
 
     monkeypatch.setenv("RUBRIK_MCP_ISSUER", "https://mcp.example.com")
-    monkeypatch.setenv("RUBRIK_MCP_OKTA_ORG", OKTA)
+    monkeypatch.setenv("RUBRIK_MCP_TRUSTED_ISSUERS", OKTA)
     fresh = FastMCP("rubrik-test")
     monkeypatch.setattr(server, "mcp", fresh)
     server._configure_http(server._parse_args(["--transport", "http"]))
@@ -294,7 +296,7 @@ def test_registered_client_needs_secret(authz, okta_key):
 
 def test_extra_trusted_issuer(env, okta_key, tmp_path):
     claude_iss = "https://identity.anthropic.com/issuers/abc"
-    cfg = http_auth.XaaConfig.from_env({**env, "RUBRIK_MCP_TRUSTED_ISSUERS": claude_iss})
+    cfg = http_auth.XaaConfig.from_env({**env, "RUBRIK_MCP_TRUSTED_ISSUERS": f"{OKTA} {claude_iss}"})
     reg = http_auth.ClientRegistry(tmp_path / "c.json")
     keys = _FakeIssuerKeys(okta_key.public_key())
     server = http_auth.XaaAuthorizationServer(cfg, http_auth.load_or_create_signing_key(tmp_path), reg, issuer_keys=keys)
@@ -359,3 +361,24 @@ def test_issuer_keys_discovery_checks_issuer(monkeypatch):
     monkeypatch.setattr(httpx, "get", lambda url, timeout: _Resp({"issuer": "https://idp.example.com", "jwks_uri": "http://x/keys"}))
     with pytest.raises(ValueError, match="https jwks_uri"):
         http_auth.IssuerKeys()._jwks_client("https://idp.example.com")
+
+
+def test_legacy_okta_org_setting_still_works():
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA + "/"})
+    assert cfg.trusted_issuers == [OKTA]
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OKTA_ORG": OKTA,
+                                        "RUBRIK_MCP_TRUSTED_ISSUERS": "https://idp.example.com"})
+    assert cfg.trusted_issuers == ["https://idp.example.com", OKTA]
+
+
+def test_non_okta_issuer_with_oauth2_path_allowed():
+    # The custom-authorization-server guard applies to Okta hosts only.
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER,
+                                        "RUBRIK_MCP_TRUSTED_ISSUERS": "https://idp.example.com/oauth2/x"})
+    assert cfg.trusted_issuers == ["https://idp.example.com/oauth2/x"]
+
+
+def test_auth_okta_is_alias_for_xaa(env, monkeypatch):
+    from rubrik import server
+    assert server._parse_args(["--transport", "http"]).auth == "xaa"
+    assert server._parse_args(["--transport", "http", "--auth", "okta"]).auth == "okta"
