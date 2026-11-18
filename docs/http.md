@@ -98,6 +98,48 @@ client.
 `examples/xaa_requesting_app.py` runs the whole flow from a laptop against a
 local server.
 
+## SSO sign-in and MCP OAuth
+
+The server can also act as an OIDC application of your identity provider (Okta,
+Entra ID, or another OIDC provider). This gives users a sign-in and landing page
+(the SSO part an identity provider's app catalog expects), and it lets AI clients
+connect with the standard MCP OAuth authorization code flow. Use it for identity
+providers that do not issue ID-JAGs (for example Entra ID today) and for AI
+clients that do not support Cross App Access.
+
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `RUBRIK_MCP_OIDC_ISSUER` | to enable | Issuer of your identity provider, e.g. `https://acme.okta.com` or `https://login.microsoftonline.com/<tenant>/v2.0` |
+| `RUBRIK_MCP_OIDC_CLIENT_ID` | yes | Client ID of the app for this server in your identity provider |
+| `RUBRIK_MCP_OIDC_CLIENT_SECRET` | yes | Its client secret |
+| `RUBRIK_MCP_OIDC_SCOPES` | no | Scopes to request. Default `openid profile email`. For Okta, add `groups` to receive group names. |
+| `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | ID token claim that holds groups. Default `groups`. |
+| `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write` |
+| `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin` |
+| `RUBRIK_MCP_SESSION_HOURS` | no | How long a sign-in lasts before the user must sign in again. Default 8. |
+| `RUBRIK_MCP_DCR_ENABLED` | no | `true` to allow dynamic client registration. Default off. |
+
+In your identity provider, set the app's sign-in redirect URI to
+`<issuer>/callback` and its initiate login URI to `<issuer>/login`. Decide who
+can sign in by assigning users or groups to the app. Every user who can sign in
+gets `rsc.read`; the group settings above add `rsc.write` and
+`rsc.workflows.admin`. Entra ID sends group object IDs, not names, so list the IDs.
+
+AI clients identify themselves in one of three ways:
+
+- A Client ID Metadata Document (the client ID is an https URL), as Claude does.
+  No setup.
+- A client you register: `rubrik-mcp-xaa add-client <id> --redirect-uri <url>`
+  (add `--public` for a client without a secret). Enter the client ID, and the
+  secret if there is one, in the AI client.
+- Dynamic client registration, when `RUBRIK_MCP_DCR_ENABLED` is `true`.
+
+Users approve each new CIMD or dynamically registered client on a consent screen.
+Clients you register skip it. Access tokens last up to `RUBRIK_MCP_TOKEN_TTL`;
+refresh tokens rotate on each use and stop working when the sign-in expires.
+Sign-in sessions, codes, and refresh tokens are held in memory, so they are lost
+on restart and are not shared between replicas.
+
 ## What the token does not change
 
 Okta decides who may reach the MCP server. RSC API calls still use the server's

@@ -1,0 +1,367 @@
+"""OIDC sign-in and the MCP OAuth authorization code flow, end to end over HTTP."""
+
+import base64
+import hashlib
+import logging
+import re
+import time
+from urllib.parse import parse_qs, urlencode, urlparse
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from rubrik import http_auth, oauth_flow
+
+ISSUER = "https://mcp.example.com"
+IDP = "https://idp.example.com"
+CIMD_ID = "https://client.example.com/oauth/metadata.json"
+CLIENT_CB = "https://client.example.com/callback"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_audit_log(monkeypatch, tmp_path):
+    from rubrik import server
+    audit = logging.getLogger("rubrik.mcp.audit.test_oauth_flow")
+    audit.handlers = [logging.FileHandler(tmp_path / "audit.log")]
+    audit.propagate = False
+    monkeypatch.setattr(server, "audit_logger", audit)
+
+
+@pytest.fixture(scope="module")
+def idp_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+    def json(self):
+        return self._body
+
+
+class _Key:
+    def __init__(self, key):
+        self.key = key
+
+
+class FakeIdP:
+    """Discovery, token endpoint, and JWKS for a fake OIDC provider."""
+
+    def __init__(self, key):
+        self.key = key
+        self.claims = {}
+        self.nonce = None
+        self.token_requests = []
+
+    def get(self, url):
+        assert url == f"{IDP}/.well-known/openid-configuration"
+        return _Resp(200, {"issuer": IDP, "authorization_endpoint": f"{IDP}/authorize",
+                           "token_endpoint": f"{IDP}/token", "jwks_uri": f"{IDP}/keys",
+                           "token_endpoint_auth_methods_supported": ["client_secret_basic"]})
+
+    def post(self, url, data=None, auth=None):
+        self.token_requests.append((url, data, auth))
+        now = int(time.time())
+        claims = {"iss": IDP, "aud": "mcp-app", "sub": "00u-user", "email": "user@example.com",
+                  "iat": now, "exp": now + 300, "nonce": self.nonce, **self.claims}
+        return _Resp(200, {"id_token": jwt.encode(claims, self.key, algorithm="RS256")})
+
+    def get_signing_key_from_jwt(self, token):
+        return _Key(self.key.public_key())
+
+
+def _cimd_doc(client_id):
+    return {"client_id": client_id, "client_name": "Example AI", "redirect_uris": [CLIENT_CB]}
+
+
+@pytest.fixture
+def app(monkeypatch, tmp_path, idp_key):
+    from mcp.server.fastmcp import FastMCP
+    from starlette.testclient import TestClient
+    from rubrik import server
+
+    env = {"RUBRIK_MCP_CONFIG_DIR": str(tmp_path), "RUBRIK_MCP_ISSUER": ISSUER,
+           "RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "mcp-app",
+           "RUBRIK_MCP_OIDC_CLIENT_SECRET": "app-secret", "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers"}
+    for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_DCR_ENABLED"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    fresh = FastMCP("rubrik-test")
+    monkeypatch.setattr(server, "mcp", fresh)
+    server._configure_http(server._parse_args(["--transport", "http"]))
+    interactive = next(r for r in fresh._custom_starlette_routes if r.path == "/login").endpoint.__self__
+    idp = FakeIdP(idp_key)
+    interactive.provider = oauth_flow.OidcProvider(interactive.oidc, http_get=idp.get, http_post=idp.post,
+                                                   jwks_client=idp)
+    interactive.cimd = oauth_flow.CimdResolver(fetch=_cimd_doc)
+
+    class Ctx:
+        pass
+    ctx = Ctx()
+    ctx.idp, ctx.interactive, ctx.mcp = idp, interactive, fresh
+    with TestClient(fresh.streamable_http_app(), base_url=ISSUER, follow_redirects=False) as client:
+        ctx.client = client
+        yield ctx
+
+
+def _pkce():
+    verifier = "v" * 50
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def _authorize_params(challenge, client_id=CIMD_ID, scope="rsc.read rsc.write", **extra):
+    return {"response_type": "code", "client_id": client_id, "redirect_uri": CLIENT_CB, "state": "s1",
+            "code_challenge": challenge, "code_challenge_method": "S256", "scope": scope, **extra}
+
+
+def _sign_in_then_authorize(ctx, params, groups=None, consent="allow"):
+    """Run /authorize through sign-in and consent; return the final redirect Location."""
+    c = ctx.client
+    r = c.get("/authorize?" + urlencode(params))
+    assert r.status_code in (200, 302)
+    if r.status_code == 302 and not r.headers["location"].startswith("/login?"):
+        return r.headers["location"]  # already signed in, trusted client
+    if r.status_code == 200:  # already signed in, consent page
+        return _consent(c, r, consent)
+    r = c.get(r.headers["location"])
+    assert r.status_code == 302
+    idp_url = urlparse(r.headers["location"])
+    assert idp_url.netloc == "idp.example.com"
+    q = parse_qs(idp_url.query)
+    assert q["code_challenge_method"] == ["S256"] and q["redirect_uri"] == [f"{ISSUER}/callback"]
+    ctx.idp.nonce = q["nonce"][0]
+    ctx.idp.claims = {"groups": groups or []}
+    r = c.get("/callback?" + urlencode({"code": "idp-code", "state": q["state"][0]}))
+    assert r.status_code == 302, r.text
+    r = c.get(r.headers["location"])
+    if r.status_code == 302:  # trusted client: no consent page
+        return r.headers["location"]
+    return _consent(c, r, consent)
+
+
+def _consent(c, r, consent):
+    assert r.status_code == 200 and "Allow access?" in r.text
+    rid = re.search(r"name='request_id' value='([^']+)'", r.text).group(1)
+    csrf = re.search(r"name='csrf' value='([^']+)'", r.text).group(1)
+    r = c.post("/authorize", data={"request_id": rid, "csrf": csrf, "decision": consent})
+    assert r.status_code == 302
+    return r.headers["location"]
+
+
+def _code_from(location):
+    q = parse_qs(urlparse(location).query)
+    assert q["state"] == ["s1"] and q["iss"] == [ISSUER]
+    return q["code"][0]
+
+
+def _token(ctx, **form):
+    return ctx.client.post("/token", data=form)
+
+
+# --- the full flow -----------------------------------------------------------
+
+def test_full_flow_cimd_client_with_write_group(app):
+    verifier, challenge = _pkce()
+    loc = _sign_in_then_authorize(app, _authorize_params(challenge), groups=["rubrik-writers"])
+    code = _code_from(loc)
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id=CIMD_ID, code_verifier=verifier)
+    assert r.status_code == 200, r.text
+    tok = r.json()
+    assert tok["scope"] == "rsc.read rsc.write" and tok["refresh_token"]
+    assert r.headers["cache-control"] == "no-store"
+    claims = jwt.decode(tok["access_token"], options={"verify_signature": False})
+    assert claims["auth_method"] == "oauth" and claims["idp_iss"] == IDP and claims["email"] == "user@example.com"
+
+    r = app.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}},
+        headers={"authorization": f"Bearer {tok['access_token']}", "accept": "application/json, text/event-stream"})
+    assert r.status_code == 200
+
+    # Refresh rotates; reusing the old token revokes the whole family.
+    r2 = _token(app, grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=CIMD_ID)
+    assert r2.status_code == 200 and r2.json()["refresh_token"] != tok["refresh_token"]
+    r3 = _token(app, grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=CIMD_ID)
+    assert r3.status_code == 400 and r3.json()["error"] == "invalid_grant"
+    r4 = _token(app, grant_type="refresh_token", refresh_token=r2.json()["refresh_token"], client_id=CIMD_ID)
+    assert r4.status_code == 400
+
+
+def test_user_without_group_gets_read_only(app):
+    verifier, challenge = _pkce()
+    code = _code_from(_sign_in_then_authorize(app, _authorize_params(challenge), groups=["other"]))
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id=CIMD_ID, code_verifier=verifier)
+    assert r.json()["scope"] == "rsc.read"
+
+
+def test_consent_denied(app):
+    _, challenge = _pkce()
+    loc = _sign_in_then_authorize(app, _authorize_params(challenge), consent="deny")
+    assert parse_qs(urlparse(loc).query)["error"] == ["access_denied"]
+
+
+def test_preregistered_confidential_client_skips_consent_and_needs_secret(app):
+    reg = http_auth.ClientRegistry()
+    secret = reg.add("copilot", redirect_uris=[CLIENT_CB])
+    verifier, challenge = _pkce()
+    code = _code_from(_sign_in_then_authorize(app, _authorize_params(challenge, client_id="copilot")))
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id="copilot", code_verifier=verifier)
+    assert r.status_code == 401
+    code = _code_from(_sign_in_then_authorize(app, _authorize_params(challenge, client_id="copilot")))
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id="copilot", client_secret=secret, code_verifier=verifier)
+    assert r.status_code == 200, r.text
+
+
+# --- refusals ----------------------------------------------------------------
+
+def test_wrong_verifier_and_code_reuse(app):
+    verifier, challenge = _pkce()
+    code = _code_from(_sign_in_then_authorize(app, _authorize_params(challenge)))
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id=CIMD_ID, code_verifier="x" * 50)
+    assert r.json()["error"] == "invalid_grant"
+    # The code was consumed by the failed attempt.
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id=CIMD_ID, code_verifier=verifier)
+    assert r.json()["error"] == "invalid_grant"
+
+
+def test_unregistered_redirect_uri_is_not_followed(app):
+    _, challenge = _pkce()
+    params = _authorize_params(challenge, redirect_uri="https://evil.example.com/cb")
+    r = app.client.get("/authorize?" + urlencode(params))
+    assert r.status_code == 400 and "location" not in r.headers
+
+
+def test_pkce_required(app):
+    params = _authorize_params("x")
+    params.pop("code_challenge_method")
+    r = app.client.get("/authorize?" + urlencode(params))
+    assert r.status_code == 302 and "error=invalid_request" in r.headers["location"]
+
+
+def test_unknown_client(app):
+    _, challenge = _pkce()
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge, client_id="nobody")))
+    assert r.status_code == 400
+
+
+def test_id_token_nonce_mismatch_fails_sign_in(app):
+    r = app.client.get("/login")
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    app.idp.nonce = "wrong"
+    r = app.client.get("/callback?" + urlencode({"code": "c", "state": q["state"][0]}))
+    assert r.status_code == 403 and "rubrik_mcp_session" not in r.cookies
+
+
+def test_callback_with_idp_error(app):
+    r = app.client.get("/login")
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    r = app.client.get("/callback?" + urlencode({"state": state, "error": "access_denied",
+                                                "error_description": "User is not assigned"}))
+    assert r.status_code == 403 and "User is not assigned" in r.text
+
+
+def test_expired_session_refuses_refresh(app):
+    verifier, challenge = _pkce()
+    code = _code_from(_sign_in_then_authorize(app, _authorize_params(challenge)))
+    tok = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+                 client_id=CIMD_ID, code_verifier=verifier).json()
+    entry = app.interactive._refresh.get(tok["refresh_token"])
+    entry["session_expires"] = int(time.time()) - 1
+    r = _token(app, grant_type="refresh_token", refresh_token=tok["refresh_token"], client_id=CIMD_ID)
+    assert r.json()["error"] == "invalid_grant"
+
+
+# --- landing page, metadata, DCR, CIMD -----------------------------------------
+
+def test_landing_page(app):
+    r = app.client.get("/")
+    assert "Sign in" in r.text
+    _, challenge = _pkce()
+    _sign_in_then_authorize(app, _authorize_params(challenge))
+    r = app.client.get("/")
+    assert "user@example.com" in r.text and f"{ISSUER}/mcp" in r.text
+    r = app.client.get("/logout")
+    assert "Signed out" in r.text
+
+
+def test_metadata(app):
+    md = app.client.get("/.well-known/oauth-authorization-server").json()
+    assert md["authorization_endpoint"] == f"{ISSUER}/authorize"
+    assert md["code_challenge_methods_supported"] == ["S256"]
+    assert md["client_id_metadata_document_supported"] is True
+    assert "authorization_code" in md["grant_types_supported"]
+    assert "registration_endpoint" not in md
+
+
+def test_dcr_off_by_default(app):
+    r = app.client.post("/register", json={"redirect_uris": [CLIENT_CB]})
+    assert r.status_code == 404
+
+
+def test_dcr_when_enabled(app, monkeypatch):
+    import dataclasses
+    app.interactive.oidc = dataclasses.replace(app.interactive.oidc, dcr_enabled=True)
+    r = app.client.post("/register", json={"redirect_uris": [CLIENT_CB], "client_name": "Copilot Studio"})
+    assert r.status_code == 201, r.text
+    cid = r.json()["client_id"]
+    assert "client_secret" not in r.json()
+    verifier, challenge = _pkce()
+    loc = _sign_in_then_authorize(app, _authorize_params(challenge, client_id=cid))  # consent shown
+    code = _code_from(loc)
+    r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
+               client_id=cid, code_verifier=verifier)
+    assert r.status_code == 200
+    assert app.client.post("/register", json={"redirect_uris": ["http://evil.example.com/cb"]}).status_code == 400
+
+
+def test_cimd_document_must_match():
+    res = oauth_flow.CimdResolver(fetch=lambda url: {"client_id": "https://other", "redirect_uris": [CLIENT_CB]})
+    with pytest.raises(http_auth.OAuthError):
+        res.resolve(CIMD_ID)
+
+
+@pytest.mark.parametrize("url", ["https://127.0.0.1/meta", "https://localhost/meta", "http://example.com/m"])
+def test_cimd_refuses_private_or_plain_http(url):
+    with pytest.raises(http_auth.OAuthError):
+        oauth_flow.CimdResolver._check_host(url)
+
+
+# --- configuration ---------------------------------------------------------------
+
+def test_oidc_only_server_is_valid_and_xaa_is_refused(tmp_path):
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OIDC_ISSUER": IDP})
+    assert cfg.trusted_issuers == []
+    server = http_auth.XaaAuthorizationServer(cfg, http_auth.load_or_create_signing_key(tmp_path),
+                                              http_auth.ClientRegistry(tmp_path / "c.json"))
+    with pytest.raises(http_auth.OAuthError) as e:
+        server.redeem({}, {"grant_type": http_auth.GRANT_JWT_BEARER, "assertion": "x", "client_id": "a"})
+    assert e.value.error == "unsupported_grant_type"
+
+
+def test_server_needs_xaa_or_oidc():
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_TRUSTED_ISSUERS or RUBRIK_MCP_OIDC_ISSUER"):
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER})
+
+
+def test_oidc_config_validation():
+    assert oauth_flow.OidcConfig.from_env({}) is None
+    with pytest.raises(http_auth.AuthConfigError, match="CLIENT_ID"):
+        oauth_flow.OidcConfig.from_env({"RUBRIK_MCP_OIDC_ISSUER": IDP})
+    cfg = oauth_flow.OidcConfig.from_env({"RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "a",
+                                          "RUBRIK_MCP_OIDC_CLIENT_SECRET": "b", "RUBRIK_MCP_OIDC_SCOPES": "email groups",
+                                          "RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS": "admins"})
+    assert cfg.scopes[0] == "openid" and cfg.session_hours == 8 and not cfg.dcr_enabled
+    assert cfg.scopes_for(["admins"]) == {"rsc.read", "rsc.workflows.admin"}

@@ -2880,7 +2880,25 @@ def _configure_http(args) -> None:
         mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger)
         mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
         mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
-        print(f"[rubrik] HTTP auth: XAA, issuer {cfg.issuer}, trusting ID-JAGs from {', '.join(cfg.trusted_issuers)}",
+
+        from rubrik import oauth_flow
+        oidc_cfg = oauth_flow.OidcConfig.from_env()
+        if oidc_cfg is not None:
+            interactive = oauth_flow.InteractiveAuth(
+                cfg, oidc_cfg, key, http_auth.ClientRegistry(), audit=audit_logger
+            )
+            authz.interactive = interactive
+            mcp.custom_route("/", methods=["GET"])(interactive.home)
+            mcp.custom_route("/login", methods=["GET"])(interactive.login)
+            mcp.custom_route("/callback", methods=["GET"])(interactive.callback)
+            mcp.custom_route("/logout", methods=["GET"])(interactive.logout)
+            mcp.custom_route("/authorize", methods=["GET", "POST"])(interactive.authorize)
+            mcp.custom_route("/register", methods=["POST"])(interactive.register)
+            print(f"[rubrik] HTTP auth: OIDC sign-in with {oidc_cfg.issuer}; MCP OAuth enabled "
+                  f"(sign-in lasts {oidc_cfg.session_hours}h; dynamic registration "
+                  f"{'on' if oidc_cfg.dcr_enabled else 'off'})", file=sys.stderr, flush=True)
+        print(f"[rubrik] HTTP auth: issuer {cfg.issuer}; XAA trusts ID-JAGs from "
+              f"{', '.join(cfg.trusted_issuers) or '(none)'}",
               file=sys.stderr, flush=True)
 
     # Behind a TLS proxy the Host header is the public name, which the SDK's

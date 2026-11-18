@@ -150,7 +150,11 @@ class XaaConfig:
         legacy = (env.get("RUBRIK_MCP_OKTA_ORG") or "").strip().rstrip("/")
         if legacy and legacy not in trusted:
             trusted.append(legacy)
-        missing = [n for n, v in (("RUBRIK_MCP_ISSUER", issuer), ("RUBRIK_MCP_TRUSTED_ISSUERS", trusted)) if not v]
+        missing = [n for n, v in (("RUBRIK_MCP_ISSUER", issuer),) if not v]
+        if not trusted and not (env.get("RUBRIK_MCP_OIDC_ISSUER") or "").strip():
+            # A server needs at least one way in: XAA (trusted ID-JAG issuers)
+            # or OIDC sign-in with the OAuth authorization code flow.
+            missing.append("RUBRIK_MCP_TRUSTED_ISSUERS or RUBRIK_MCP_OIDC_ISSUER")
         if missing:
             raise AuthConfigError(f"missing required setting(s): {', '.join(missing)}")
         _check_url("RUBRIK_MCP_ISSUER", issuer)
@@ -231,20 +235,75 @@ class ClientRegistry:
             return None
         return entry
 
-    def add(self, client_id: str, scopes: list[str] | None = None) -> str:
-        data = self._load()
-        if client_id in data:
-            raise AuthConfigError(f"client {client_id!r} already exists")
-        secret = secrets.token_urlsafe(32)
-        data[client_id] = {"secret_sha256": _hash_secret(secret), "scopes": scopes or None,
-                           "created": int(time.time())}
+    def get(self, client_id: str) -> dict[str, Any] | None:
+        entry = self._load().get(client_id)
+        return entry if isinstance(entry, dict) else None
+
+    def _save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, indent=2)
         os.replace(tmp, self.path)
+
+    def add(self, client_id: str, scopes: list[str] | None = None,
+            redirect_uris: list[str] | None = None, public: bool = False,
+            dynamic: bool = False, client_name: str | None = None) -> str | None:
+        """Register a client. Returns its secret, or None for a public client.
+
+        A client with redirect_uris can use the OAuth authorization code flow;
+        any client can redeem ID-JAGs (XAA).
+        """
+        data = self._load()
+        if client_id in data:
+            raise AuthConfigError(f"client {client_id!r} already exists")
+        for uri in redirect_uris or []:
+            check_redirect_uri(uri)
+        secret = None if public else secrets.token_urlsafe(32)
+        entry: dict[str, Any] = {"scopes": scopes or None, "created": int(time.time())}
+        if secret:
+            entry["secret_sha256"] = _hash_secret(secret)
+        if redirect_uris:
+            entry["redirect_uris"] = list(redirect_uris)
+        if public:
+            entry["public"] = True
+        if dynamic:
+            entry["dynamic"] = True
+        if client_name:
+            entry["client_name"] = client_name
+        data[client_id] = entry
+        self._save(data)
         return secret
+
+
+def check_redirect_uri(uri: str) -> None:
+    """OAuth redirect URIs must be https, or http on a loopback host (native apps)."""
+    from urllib.parse import urlparse
+    u = urlparse(uri)
+    if u.fragment:
+        raise AuthConfigError(f"redirect URI must not have a fragment: {uri!r}")
+    if u.scheme == "https" and u.hostname:
+        return
+    if u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1"):
+        return
+    raise AuthConfigError(f"redirect URI must be https (or http on localhost): {uri!r}")
+
+
+def mint_access_token(config: "XaaConfig", key: ec.EllipticCurvePrivateKey, *, sub: str,
+                      client_id: str, scope: str, idp_iss: str, auth_method: str,
+                      email: str | None = None, ttl: int | None = None,
+                      extra: dict[str, Any] | None = None) -> tuple[str, int]:
+    """Sign an access token for /mcp. Returns (token, lifetime in seconds)."""
+    now = int(time.time())
+    lifetime = min(ttl or config.token_ttl, config.token_ttl)
+    claims = {
+        "iss": config.issuer, "aud": config.resource_url, "sub": sub, "client_id": client_id,
+        "scope": scope, "iat": now, "exp": now + lifetime, "jti": str(uuid.uuid4()),
+        "idp_iss": idp_iss, "email": email, "auth_method": auth_method,
+        **(extra or {}),
+    }
+    return jwt.encode(claims, key, algorithm=_ACCESS_TOKEN_ALG, headers={"typ": "at+jwt"}), lifetime
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +385,9 @@ class XaaAuthorizationServer:
         self._issuer_keys = issuer_keys or IssuerKeys()
         self._audit = audit
         self._replay = replay or ReplayCache()
+        # Set to an oauth_flow.InteractiveAuth when OIDC sign-in is configured;
+        # it handles the authorization_code and refresh_token grants.
+        self.interactive: Any = None
 
     # -- client authentication --
 
@@ -409,8 +471,13 @@ class XaaAuthorizationServer:
                 raise OAuthError("invalid_target", f"resource {v!r} is not served here")
 
     def redeem(self, headers: dict[str, str], form: dict[str, str]) -> dict[str, Any]:
-        if form.get("grant_type") != GRANT_JWT_BEARER:
-            raise OAuthError("unsupported_grant_type", f"only {GRANT_JWT_BEARER} is supported")
+        grant = form.get("grant_type")
+        if grant in ("authorization_code", "refresh_token") and self.interactive is not None:
+            return self.interactive.redeem(headers, form)
+        if grant != GRANT_JWT_BEARER:
+            raise OAuthError("unsupported_grant_type", f"grant type {grant!r} is not supported")
+        if not self.config.trusted_issuers:
+            raise OAuthError("unsupported_grant_type", "this server accepts no identity assertions")
         client_id, secret = self._client_credentials(headers, form)
         client = self._authenticate_client(client_id, secret)
         assertion = form.get("assertion")
@@ -433,26 +500,20 @@ class XaaAuthorizationServer:
             raise OAuthError("invalid_scope", "no grantable scope")
         scope = " ".join(sorted(granted))
 
-        now = int(time.time())
-        access = jwt.encode(
-            {
-                "iss": self.config.issuer, "aud": self.config.resource_url,
-                "sub": claims["sub"], "client_id": client_id, "scope": scope,
-                "iat": now, "exp": now + self.config.token_ttl, "jti": str(uuid.uuid4()),
-                # Kept for audit: which IdP vouched for the user, and the ID-JAG used.
-                "idp_iss": claims["iss"], "email": claims.get("email"), "id_jag_jti": claims.get("jti"),
-            },
-            self._key, algorithm=_ACCESS_TOKEN_ALG, headers={"typ": "at+jwt"},
+        access, lifetime = mint_access_token(
+            self.config, self._key, sub=claims["sub"], client_id=client_id, scope=scope,
+            idp_iss=claims["iss"], auth_method="xaa", email=claims.get("email"),
+            extra={"id_jag_jti": claims.get("jti")},
         )
         if self._audit:
             self._audit.info(json.dumps({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "event": "xaa_token_issued",
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "xaa_token_issued",
                 "sub": claims["sub"], "email": claims.get("email"), "client_id": client_id,
                 "idp_iss": claims["iss"], "scope": scope, "id_jag_jti": claims.get("jti"),
                 "act": claims.get("act"),
             }))
-        # No refresh_token, by design.
-        return {"access_token": access, "token_type": "Bearer", "expires_in": self.config.token_ttl, "scope": scope}
+        # No refresh_token for XAA, by design: the client presents a new ID-JAG.
+        return {"access_token": access, "token_type": "Bearer", "expires_in": lifetime, "scope": scope}
 
     # -- HTTP handlers --
 
@@ -470,7 +531,8 @@ class XaaAuthorizationServer:
         except OAuthError as exc:
             if self._audit:
                 self._audit.info(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                             "event": "xaa_token_denied", "error": exc.error,
+                                             "event": "token_denied", "grant_type": form.get("grant_type"),
+                                             "error": exc.error,
                                              "detail": exc.description}))
             headers = dict(no_store)
             if exc.status == 401:
@@ -489,7 +551,9 @@ class XaaAuthorizationServer:
             # "none" lets Claude present its client ID metadata document as a public client.
             "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
             "scopes_supported": self.config.scopes,
-        }
+            **(self.interactive.metadata_fields() if self.interactive is not None else {}),
+        } | ({"grant_types_supported": [GRANT_JWT_BEARER, *self.interactive.grant_types()]}
+             if self.interactive is not None else {})
 
     async def metadata_endpoint(self, request: Request) -> JSONResponse:
         return JSONResponse(self.metadata())
@@ -540,19 +604,25 @@ class LocalTokenVerifier(TokenVerifier):
 
 def admin_main(argv: list[str] | None = None) -> None:
     import argparse
-    parser = argparse.ArgumentParser(prog="rubrik-mcp-xaa", description="Manage XAA clients for rubrik-mcp")
+    parser = argparse.ArgumentParser(prog="rubrik-mcp-xaa", description="Manage the AI clients that may connect to rubrik-mcp over HTTP")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    add = sub.add_parser("add-client", help="register an AI agent that may redeem ID-JAGs")
+    add = sub.add_parser("add-client", help="register an AI client (XAA, OAuth sign-in, or both)")
     add.add_argument("client_id")
     add.add_argument("--scopes", default="", help="limit this client to these scopes (space/comma separated)")
+    add.add_argument("--redirect-uri", action="append", default=[],
+                     help="OAuth redirect URI of the AI client (repeat for more); needed for the sign-in flow")
+    add.add_argument("--public", action="store_true", help="public client: no secret (PKCE only)")
     sub.add_parser("list-clients", help="list registered client IDs")
     args = parser.parse_args(argv)
     reg = ClientRegistry()
     if args.cmd == "add-client":
         scopes = [s for s in args.scopes.replace(",", " ").split() if s]
-        secret = reg.add(args.client_id, scopes)
-        print(f"client_id:     {args.client_id}\nclient_secret: {secret}\n"
-              f"Stored hashed in {reg.path}. The secret is shown once.")
+        secret = reg.add(args.client_id, scopes, redirect_uris=args.redirect_uri, public=args.public)
+        print(f"client_id:     {args.client_id}")
+        if secret:
+            print(f"client_secret: {secret}\nStored hashed in {reg.path}. The secret is shown once.")
+        else:
+            print(f"Public client (no secret). Stored in {reg.path}.")
     else:
         for cid in reg._load():
             print(cid)
