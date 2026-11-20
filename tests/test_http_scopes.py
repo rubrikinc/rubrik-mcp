@@ -73,9 +73,20 @@ def test_read_tool_needs_read_scope(audit, caller):
     @server.audit_tool
     def rsc_get_clusters():
         return {"ok": True}
-    caller("rsc.workflows.admin")
+    caller()
     with pytest.raises(server.ScopeError):
         rsc_get_clusters()
+
+
+def test_broader_scopes_include_read(caller):
+    # MCP spec: servers must honor scope hierarchies.
+    @server.audit_tool
+    def rsc_get_clusters():
+        return {"ok": True}
+    caller("rsc.write")
+    assert rsc_get_clusters() == {"ok": True}
+    caller("rsc.workflows.admin")
+    assert rsc_get_clusters() == {"ok": True}
 
 
 def test_workflow_admin_scope():

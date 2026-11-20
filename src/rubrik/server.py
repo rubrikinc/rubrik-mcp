@@ -178,7 +178,10 @@ def _require_scope(scope: str) -> None:
     gating policy plus the service account bound what they can do.
     """
     token = get_access_token()
-    if token is not None and scope not in token.scopes:
+    if token is None:
+        return
+    from rubrik.http_auth import expand_scopes
+    if scope not in expand_scopes(token.scopes):
         raise ScopeError(f"this action needs the {scope} scope, which your access token does not carry")
 
 
@@ -2870,16 +2873,22 @@ def _configure_http(args) -> None:
         authz = http_auth.XaaAuthorizationServer(
             cfg, key, http_auth.ClientRegistry(), audit=audit_logger
         )
+        # Protected Resource Metadata points clients at the authorization server.
+        # If this server issues no tokens itself, that is the external one.
         mcp.settings.auth = AuthSettings(
-            issuer_url=cfg.issuer,
+            issuer_url=cfg.issuer if cfg.has_local_auth_server else cfg.external_issuers[0],
             resource_server_url=cfg.resource_url,
             required_scopes=None,
             # LocalTokenVerifier checks aud against the resource URL itself.
             validate_token_resource=False,
         )
         mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger)
-        mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
-        mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
+        if cfg.has_local_auth_server:
+            mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
+            mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
+        if cfg.external_issuers:
+            print(f"[rubrik] HTTP auth: /mcp also accepts access tokens from {', '.join(cfg.external_issuers)} "
+                  f"(audience {cfg.external_audience})", file=sys.stderr, flush=True)
 
         from rubrik import oauth_flow
         oidc_cfg = oauth_flow.OidcConfig.from_env()

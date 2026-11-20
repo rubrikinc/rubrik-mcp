@@ -69,9 +69,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from rubrik.http_auth import (
-    SCOPE_READ, SCOPE_WORKFLOWS_ADMIN, SCOPE_WRITE,
     AuthConfigError, ClientRegistry, OAuthError, XaaConfig,
-    _check_url, _scope_list, _split, check_redirect_uri, mint_access_token,
+    _check_url, _scope_list, _split, check_redirect_uri, mint_access_token, scopes_from_groups,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,12 +133,7 @@ class OidcConfig:
         )
 
     def scopes_for(self, groups: list[str]) -> set[str]:
-        granted = {SCOPE_READ}
-        if set(groups) & set(self.write_groups):
-            granted.add(SCOPE_WRITE)
-        if set(groups) & set(self.admin_groups):
-            granted.add(SCOPE_WORKFLOWS_ADMIN)
-        return granted
+        return scopes_from_groups(groups, self.write_groups, self.admin_groups)
 
 
 # ---------------------------------------------------------------------------

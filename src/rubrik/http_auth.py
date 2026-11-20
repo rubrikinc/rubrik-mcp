@@ -34,6 +34,21 @@ Configuration (environment):
     RUBRIK_MCP_SCOPES         Scopes this server grants, space/comma separated.
                               Default "rsc.read".
     RUBRIK_MCP_TOKEN_TTL      Access token lifetime in seconds. Default 900.
+    RUBRIK_MCP_EXTERNAL_ISSUERS
+                              Authorization servers whose access tokens /mcp
+                              accepts directly (an enterprise IdP, an API gateway's
+                              token service, or later RSC). Their tokens must name
+                              this server as the audience.
+    RUBRIK_MCP_EXTERNAL_AUDIENCE
+                              Audience those tokens must carry. Default: the
+                              resource URL. (Entra ID: the app ID URI.)
+    RUBRIK_MCP_EXTERNAL_JWKS_URI
+                              Key set URL, for a single external issuer that
+                              publishes no discovery document.
+    RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM
+                              Token claim that holds groups. Default "groups".
+    RUBRIK_MCP_WRITE_GROUPS / RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS
+                              Groups that add rsc.write / rsc.workflows.admin.
     RUBRIK_MCP_PUBLIC_CLIENTS Client IDs allowed with no secret (public clients),
                               space/comma separated. Defaults to Claude's client ID
                               metadata document URL.
@@ -106,6 +121,25 @@ class OAuthError(Exception):
 # rsc.workflows.admin: save/delete org-shared workflows.
 SCOPE_READ, SCOPE_WRITE, SCOPE_WORKFLOWS_ADMIN = "rsc.read", "rsc.write", "rsc.workflows.admin"
 DEFAULT_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_WORKFLOWS_ADMIN)
+# Broader scopes include narrower ones (the MCP spec requires servers to honor
+# scope hierarchies): write and workflow admin both include read.
+IMPLIED_SCOPES = {SCOPE_WRITE: {SCOPE_READ}, SCOPE_WORKFLOWS_ADMIN: {SCOPE_READ}}
+
+
+def expand_scopes(scopes: list[str] | set[str]) -> set[str]:
+    out = set(scopes)
+    for s_ in list(out):
+        out |= IMPLIED_SCOPES.get(s_, set())
+    return out
+
+
+def scopes_from_groups(groups: list[str], write_groups: list[str], admin_groups: list[str]) -> set[str]:
+    granted = {SCOPE_READ}
+    if set(groups) & set(write_groups):
+        granted.add(SCOPE_WRITE)
+    if set(groups) & set(admin_groups):
+        granted.add(SCOPE_WORKFLOWS_ADMIN)
+    return granted
 
 
 def _split(value: str | None) -> list[str]:
@@ -135,6 +169,19 @@ class XaaConfig:
     scopes: list[str] = field(default_factory=lambda: list(DEFAULT_SCOPES))
     token_ttl: int = 900
     public_clients: list[str] = field(default_factory=lambda: [CLAUDE_CLIENT_ID])
+    external_issuers: list[str] = field(default_factory=list)
+    external_audience: str = ""
+    external_jwks_uri: str = ""
+    external_groups_claim: str = "groups"
+    write_groups: list[str] = field(default_factory=list)
+    admin_groups: list[str] = field(default_factory=list)
+
+    @property
+    def has_local_auth_server(self) -> bool:
+        """True when this server issues its own tokens (XAA or OIDC sign-in)."""
+        return bool(self.trusted_issuers) or self.oidc_enabled
+
+    oidc_enabled: bool = False
 
     @property
     def token_endpoint(self) -> str:
@@ -151,10 +198,12 @@ class XaaConfig:
         if legacy and legacy not in trusted:
             trusted.append(legacy)
         missing = [n for n, v in (("RUBRIK_MCP_ISSUER", issuer),) if not v]
-        if not trusted and not (env.get("RUBRIK_MCP_OIDC_ISSUER") or "").strip():
-            # A server needs at least one way in: XAA (trusted ID-JAG issuers)
-            # or OIDC sign-in with the OAuth authorization code flow.
-            missing.append("RUBRIK_MCP_TRUSTED_ISSUERS or RUBRIK_MCP_OIDC_ISSUER")
+        oidc_enabled = bool((env.get("RUBRIK_MCP_OIDC_ISSUER") or "").strip())
+        external = _split(env.get("RUBRIK_MCP_EXTERNAL_ISSUERS"))
+        if not trusted and not oidc_enabled and not external:
+            # A server needs at least one way in: XAA (trusted ID-JAG issuers),
+            # OIDC sign-in with the OAuth code flow, or an external authorization server.
+            missing.append("RUBRIK_MCP_TRUSTED_ISSUERS, RUBRIK_MCP_OIDC_ISSUER, or RUBRIK_MCP_EXTERNAL_ISSUERS")
         if missing:
             raise AuthConfigError(f"missing required setting(s): {', '.join(missing)}")
         _check_url("RUBRIK_MCP_ISSUER", issuer)
@@ -177,8 +226,23 @@ class XaaConfig:
             raise AuthConfigError("RUBRIK_MCP_TOKEN_TTL must be between 60 and 3600 seconds")
         public = env.get("RUBRIK_MCP_PUBLIC_CLIENTS")
         public_clients = _split(public) if public is not None else [CLAUDE_CLIENT_ID]
+        for e in external:
+            _check_url("RUBRIK_MCP_EXTERNAL_ISSUERS", e)
+            if e == issuer:
+                raise AuthConfigError("RUBRIK_MCP_EXTERNAL_ISSUERS must not include this server's own issuer")
+        jwks_uri = (env.get("RUBRIK_MCP_EXTERNAL_JWKS_URI") or "").strip()
+        if jwks_uri:
+            _check_url("RUBRIK_MCP_EXTERNAL_JWKS_URI", jwks_uri)
+            if len(external) != 1:
+                raise AuthConfigError("RUBRIK_MCP_EXTERNAL_JWKS_URI needs exactly one RUBRIK_MCP_EXTERNAL_ISSUERS entry")
         return cls(issuer=issuer, trusted_issuers=trusted, resource_url=resource_url, scopes=scopes,
-                   token_ttl=ttl, public_clients=public_clients)
+                   token_ttl=ttl, public_clients=public_clients, external_issuers=external,
+                   external_audience=(env.get("RUBRIK_MCP_EXTERNAL_AUDIENCE") or "").strip() or resource_url,
+                   external_jwks_uri=jwks_uri,
+                   external_groups_claim=(env.get("RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM") or "groups").strip(),
+                   write_groups=_split(env.get("RUBRIK_MCP_WRITE_GROUPS")),
+                   admin_groups=_split(env.get("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS")),
+                   oidc_enabled=oidc_enabled)
 
 
 # ---------------------------------------------------------------------------
@@ -319,30 +383,57 @@ def _scope_list(value: Any) -> list[str]:
 
 
 class IssuerKeys:
-    """Signing keys for trusted ID-JAG issuers, found through OIDC discovery.
+    """Signing keys for trusted issuers, found through discovery.
 
-    For each issuer: fetch <iss>/.well-known/openid-configuration, require its
-    "issuer" to equal iss exactly, then use only keys from its jwks_uri. Keys a
-    token names in its own header are never used. Clients are cached per
-    issuer; PyJWKClient refetches on an unknown kid, which covers rotation.
+    For each issuer: read its discovery document (OpenID Connect
+    ``<iss>/.well-known/openid-configuration``, then RFC 8414
+    ``/.well-known/oauth-authorization-server``), require its "issuer" to equal
+    iss exactly, and use only keys from its jwks_uri. ``jwks_overrides`` maps an
+    issuer to a key set URL for issuers with no discovery document. Keys a token
+    names in its own header are never used. PyJWKClient refetches on an unknown
+    kid, which covers key rotation.
     """
 
-    def __init__(self, timeout: float = 10):
+    def __init__(self, timeout: float = 10, jwks_overrides: dict[str, str] | None = None,
+                 http_get: Any = None):
         self._timeout = timeout
         self._clients: dict[str, jwt.PyJWKClient] = {}
+        self._overrides = dict(jwks_overrides or {})
+        self._get = http_get
 
-    def _jwks_client(self, issuer: str) -> jwt.PyJWKClient:
-        client = self._clients.get(issuer)
-        if client is None:
-            import httpx
-            r = httpx.get(f"{issuer}/.well-known/openid-configuration", timeout=self._timeout)
-            r.raise_for_status()
-            doc = r.json()
+    @staticmethod
+    def discovery_urls(issuer: str) -> list[str]:
+        from urllib.parse import urlparse
+        u = urlparse(issuer)
+        path = u.path.rstrip("/")
+        return [f"{issuer.rstrip('/')}/.well-known/openid-configuration",
+                f"{u.scheme}://{u.netloc}/.well-known/oauth-authorization-server{path}"]
+
+    def _discover_jwks_uri(self, issuer: str) -> str:
+        import httpx
+        get = self._get or (lambda url: httpx.get(url, timeout=self._timeout))
+        last: Exception | None = None
+        for url in self.discovery_urls(issuer):
+            try:
+                r = get(url)
+                if r.status_code != 200:
+                    continue
+                doc = r.json()
+            except Exception as exc:
+                last = exc
+                continue
             if doc.get("issuer") != issuer:
                 raise ValueError("discovery document issuer does not match the token issuer")
             jwks_uri = doc.get("jwks_uri")
             if not isinstance(jwks_uri, str) or not jwks_uri.startswith("https://"):
                 raise ValueError("discovery document has no https jwks_uri")
+            return jwks_uri
+        raise ValueError(f"no discovery document found for {issuer}" + (f": {last}" if last else ""))
+
+    def _jwks_client(self, issuer: str) -> jwt.PyJWKClient:
+        client = self._clients.get(issuer)
+        if client is None:
+            jwks_uri = self._overrides.get(issuer) or self._discover_jwks_uri(issuer)
             client = jwt.PyJWKClient(jwks_uri, cache_keys=True, lifespan=3600, timeout=self._timeout)
             self._clients[issuer] = client
         return client
@@ -563,39 +654,102 @@ class XaaAuthorizationServer:
 # Access token check on /mcp
 # ---------------------------------------------------------------------------
 
-class LocalTokenVerifier(TokenVerifier):
-    """Verify access tokens this server issued. Rejections go to the audit log."""
+_EXTERNAL_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"]
 
-    def __init__(self, config: XaaConfig, public_key: Any, audit: logging.Logger | None = None):
+
+class LocalTokenVerifier(TokenVerifier):
+    """Verify bearer tokens on /mcp. Rejections go to the audit log.
+
+    Accepts tokens this server issued, and, when configured, access tokens from
+    external authorization servers (RUBRIK_MCP_EXTERNAL_ISSUERS). Either way the
+    token must name this server as its audience: the MCP spec forbids accepting
+    tokens issued for anything else.
+    """
+
+    def __init__(self, config: XaaConfig, public_key: Any, audit: logging.Logger | None = None,
+                 external_keys: Any = None):
         self._config = config
         self._pub = public_key
         self._audit = audit
+        self._external_keys = external_keys or (
+            IssuerKeys(jwks_overrides={config.external_issuers[0]: config.external_jwks_uri})
+            if config.external_jwks_uri else IssuerKeys()
+        )
+
+    def _reject(self, token: str, reason: str) -> None:
+        logger.info("rejected bearer token: %s", reason)
+        if self._audit:
+            try:
+                unverified = jwt.decode(token, options={"verify_signature": False})
+            except Exception:
+                unverified = {}
+            self._audit.info(json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event": "bearer_token_rejected", "reason": reason[:200],
+                # Unverified, for correlation only.
+                "unverified_sub": unverified.get("sub"), "unverified_iss": unverified.get("iss"),
+            }))
+
+    def _verify_local(self, token: str) -> AccessToken:
+        claims = jwt.decode(
+            token, self._pub, algorithms=[_ACCESS_TOKEN_ALG],
+            audience=self._config.resource_url, issuer=self._config.issuer, leeway=_LEEWAY_SECONDS,
+            options={"require": ["exp", "iat", "iss", "aud", "sub", "client_id"]},
+        )
+        return AccessToken(
+            token=token, client_id=str(claims["client_id"]),
+            scopes=sorted(expand_scopes(_scope_list(claims.get("scope")))),
+            expires_at=int(claims["exp"]), resource=claims["aud"], subject=str(claims["sub"]),
+            claims={k: claims[k] for k in ("iss", "idp_iss", "email", "jti", "auth_method") if k in claims},
+        )
+
+    def _verify_external(self, token: str, iss: str) -> AccessToken:
+        cfg = self._config
+        key = self._external_keys.signing_key(iss, token)
+        claims = jwt.decode(
+            token, key, algorithms=_EXTERNAL_ALGORITHMS, audience=cfg.external_audience, issuer=iss,
+            leeway=_MAX_SKEW, options={"require": ["exp", "iss", "aud", "sub"]},
+        )
+        groups = claims.get(cfg.external_groups_claim) or []
+        groups = [str(g) for g in groups] if isinstance(groups, list) else []
+        # Okta uses "scp" as a list, Entra ID "scp" as a string, RFC 9068 "scope".
+        token_scopes = _scope_list(claims.get("scp")) or _scope_list(claims.get("scope"))
+        granted = scopes_from_groups(groups, cfg.write_groups, cfg.admin_groups) | set(token_scopes)
+        granted = expand_scopes(granted) & set(cfg.scopes)
+        email = claims.get("email") or claims.get("preferred_username") or claims.get("upn")
+        aud = claims["aud"]
+        return AccessToken(
+            token=token,
+            # The OAuth client that got the token, under its common claim names.
+            client_id=str(claims.get("client_id") or claims.get("azp") or claims.get("cid")
+                          or claims.get("appid") or ""),
+            scopes=sorted(granted), expires_at=int(claims["exp"]),
+            resource=aud if isinstance(aud, str) else None, subject=str(claims["sub"]),
+            claims={"iss": iss, "idp_iss": iss, "email": email, "auth_method": "external",
+                    **({"jti": claims["jti"]} if "jti" in claims else {})},
+        )
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            claims = jwt.decode(
-                token, self._pub, algorithms=[_ACCESS_TOKEN_ALG],
-                audience=self._config.resource_url, issuer=self._config.issuer, leeway=_LEEWAY_SECONDS,
-                options={"require": ["exp", "iat", "iss", "aud", "sub", "client_id"]},
-            )
+            iss = jwt.decode(token, options={"verify_signature": False}).get("iss")
         except jwt.PyJWTError as exc:
-            logger.info("rejected bearer token: %s", exc)
-            if self._audit:
-                # Unverified sub, for correlation only.
-                try:
-                    hint = jwt.decode(token, options={"verify_signature": False}).get("sub")
-                except Exception:
-                    hint = None
-                self._audit.info(json.dumps({
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "event": "bearer_token_rejected", "reason": str(exc)[:200], "unverified_sub": hint,
-                }))
+            self._reject(token, f"not a JWT: {exc}")
             return None
-        return AccessToken(
-            token=token, client_id=str(claims["client_id"]), scopes=_scope_list(claims.get("scope")),
-            expires_at=int(claims["exp"]), resource=claims["aud"], subject=str(claims["sub"]),
-            claims={k: claims[k] for k in ("iss", "idp_iss", "email", "jti") if k in claims},
-        )
+        try:
+            if iss == self._config.issuer:
+                return self._verify_local(token)
+            if iss in self._config.external_issuers:
+                # Key discovery is blocking I/O on a cache miss.
+                return await anyio.to_thread.run_sync(self._verify_external, token, iss)
+        except jwt.PyJWTError as exc:
+            self._reject(token, str(exc))
+            return None
+        except Exception as exc:
+            logger.warning("bearer token check failed: %s", exc)
+            self._reject(token, f"could not verify: {exc}")
+            return None
+        self._reject(token, "untrusted issuer")
+        return None
 
 
 # ---------------------------------------------------------------------------

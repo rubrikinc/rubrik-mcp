@@ -344,23 +344,37 @@ def test_metadata_advertises_public_client_auth(authz):
     assert "none" in server.metadata()["token_endpoint_auth_methods_supported"]
 
 
-def test_issuer_keys_discovery_checks_issuer(monkeypatch):
-    import httpx
-
+def test_issuer_keys_discovery_checks_issuer():
     class _Resp:
-        def __init__(self, doc):
-            self._doc = doc
-        def raise_for_status(self):
-            pass
+        def __init__(self, doc, status=200):
+            self._doc, self.status_code = doc, status
         def json(self):
             return self._doc
 
-    monkeypatch.setattr(httpx, "get", lambda url, timeout: _Resp({"issuer": "https://other", "jwks_uri": "https://x/keys"}))
+    keys = http_auth.IssuerKeys(http_get=lambda url: _Resp({"issuer": "https://other", "jwks_uri": "https://x/keys"}))
     with pytest.raises(ValueError, match="does not match"):
-        http_auth.IssuerKeys()._jwks_client("https://idp.example.com")
-    monkeypatch.setattr(httpx, "get", lambda url, timeout: _Resp({"issuer": "https://idp.example.com", "jwks_uri": "http://x/keys"}))
+        keys._jwks_client("https://idp.example.com")
+    keys = http_auth.IssuerKeys(http_get=lambda url: _Resp({"issuer": "https://idp.example.com", "jwks_uri": "http://x/keys"}))
     with pytest.raises(ValueError, match="https jwks_uri"):
-        http_auth.IssuerKeys()._jwks_client("https://idp.example.com")
+        keys._jwks_client("https://idp.example.com")
+
+
+def test_issuer_keys_falls_back_to_rfc8414():
+    class _Resp:
+        def __init__(self, doc, status=200):
+            self._doc, self.status_code = doc, status
+        def json(self):
+            return self._doc
+    seen = []
+
+    def get(url):
+        seen.append(url)
+        if "openid-configuration" in url:
+            return _Resp({}, 404)
+        return _Resp({"issuer": "https://as.example.com/tenant1", "jwks_uri": "https://as.example.com/keys"})
+    assert http_auth.IssuerKeys(http_get=get)._discover_jwks_uri("https://as.example.com/tenant1") == \
+        "https://as.example.com/keys"
+    assert seen[1] == "https://as.example.com/.well-known/oauth-authorization-server/tenant1"
 
 
 def test_legacy_okta_org_setting_still_works():

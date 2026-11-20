@@ -140,6 +140,33 @@ refresh tokens rotate on each use and stop working when the sign-in expires.
 Sign-in sessions, codes, and refresh tokens are held in memory, so they are lost
 on restart and are not shared between replicas.
 
+## Access tokens from an external authorization server
+
+The server can also accept access tokens that another authorization server
+issued: an enterprise identity provider, the token service of an API gateway,
+or a company's internal JWT service. The MCP specification allows the
+authorization server to be separate from the MCP server, with one condition:
+the token must name this MCP server as its audience. The server refuses tokens
+issued for anything else.
+
+| Variable | Required | Meaning |
+|----------|----------|---------|
+| `RUBRIK_MCP_EXTERNAL_ISSUERS` | to enable | Issuers whose access tokens `/mcp` accepts, space- or comma-separated, exactly as in the token's `iss` claim |
+| `RUBRIK_MCP_EXTERNAL_AUDIENCE` | no | The audience the tokens must carry. Default: `RUBRIK_MCP_RESOURCE_URL`. For Entra ID this is usually the app ID URI, such as `api://rubrik-mcp`. |
+| `RUBRIK_MCP_EXTERNAL_JWKS_URI` | no | Key set URL, for a single issuer that publishes no discovery document |
+| `RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM` | no | Claim that holds groups. Default `groups`. |
+
+The server finds each issuer's signing keys through its discovery document
+(OpenID Connect discovery, then RFC 8414), unless `RUBRIK_MCP_EXTERNAL_JWKS_URI`
+is set. Every valid token gets `rsc.read`. `RUBRIK_MCP_WRITE_GROUPS` and
+`RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` add scopes by group, and `rsc.*` values in
+the token's `scope` or `scp` claim are honored as well. `rsc.write` and
+`rsc.workflows.admin` both include `rsc.read`.
+
+If the server issues no tokens itself (no XAA trusted issuers and no OIDC
+sign-in), its Protected Resource Metadata names the first external issuer as
+the authorization server, and `/token` is not served.
+
 ## What the token does not change
 
 Okta decides who may reach the MCP server. RSC API calls still use the server's

@@ -352,7 +352,7 @@ def test_oidc_only_server_is_valid_and_xaa_is_refused(tmp_path):
 
 
 def test_server_needs_xaa_or_oidc():
-    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_TRUSTED_ISSUERS or RUBRIK_MCP_OIDC_ISSUER"):
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_EXTERNAL_ISSUERS"):
         http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER})
 
 
