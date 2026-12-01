@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://developer.rubrik.com",
-  "version": "0.12.20261102",
+  "version": "0.12.20261116",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "rubrik-mcp",
-      "version": "0.12.20261102",
+      "version": "0.12.20261116",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

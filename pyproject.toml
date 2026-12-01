@@ -33,7 +33,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp[cli]==1.30.0",
-    "rsc-client==1.9.20261102",
+    "rsc-client==1.10.20261116",
 ]
 
 # A dependency group, not an extra: groups are never written to the published
@@ -56,7 +56,9 @@ constraint-dependencies = [
     # Reaches us via mcp.
     "pyjwt==2.15.1",
     # CVE-2026-75507, CVE-2026-75508 (fixed in 3.2.12). Reaches us via
-    # rsc-client -> sgqlc, which caps graphql-core below 3.3.
+    # rsc-client -> sgqlc. sgqlc 19 allows graphql-core 3.3; we stay on 3.2
+    # until the AST handling in server.py is checked against 3.3, which sets
+    # empty AST lists to None.
     "graphql-core==3.2.13",
     # PYSEC-2026-4175, PYSEC-2026-4176, PYSEC-2026-4177 (fixed in 2.8.0).
     # Reaches us via requests.

@@ -1081,7 +1081,7 @@ wheels = [
 
 [[package]]
 name = "rsc-client"
-version = "1.9.20261102"
+version = "1.10.20261116"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -1090,9 +1090,9 @@ dependencies = [
     { name = "sgqlc" },
     { name = "snowballstemmer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/75/2206252dd60ff5abf084290ca65519eaef25496a6d74606b9f69b9347cf7/rsc_client-1.9.20261102.tar.gz", hash = "sha256:4ae0ef8e18220d4d09c37823c5e742ec97c0f01713ffe0f989a3bb375483a29f", size = 7524702, upload-time = "2026-11-12T15:06:23.444Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/9f/cca53abf48d3cb23d5cdf16f0b0706d6581937b0528306e1b4fd585e8694/rsc_client-1.10.20261116.tar.gz", hash = "sha256:738f9c41e0dbc55d0759a82faa7150368622e8d0b259b229c3ceb193e2fa65bb", size = 9082851, upload-time = "2026-12-01T20:48:16.754Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/04/664333fe7d887ea124c342759e985925b642ca7e8c40709f7e32e515997c/rsc_client-1.9.20261102-py3-none-any.whl", hash = "sha256:5a5ca3c4745315efc804c0eabebacc112f04147aee32b4ed6029514643bc5dc0", size = 2891689, upload-time = "2026-11-12T15:06:21.455Z" },
+    { url = "https://files.pythonhosted.org/packages/11/a3/5a0a7a93126616e81bf4c04cad1cb40679d7e6cabcb3850d46b7ddef0268/rsc_client-1.10.20261116-py3-none-any.whl", hash = "sha256:666d863b8910ab33b5f79766dc00c7e30330431f90bc5252ab7be4c8baeef31f", size = 3131591, upload-time = "2026-12-01T20:48:15.302Z" },
 ]
 
 [[package]]
@@ -1111,7 +1111,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = "==1.30.0" },
-    { name = "rsc-client", specifier = "==1.9.20261102" },
+    { name = "rsc-client", specifier = "==1.10.20261116" },
 ]
 
 [package.metadata.requires-dev]
@@ -1119,14 +1119,14 @@ test = [{ name = "pytest", specifier = "==9.2.0" }]
 
 [[package]]
 name = "sgqlc"
-version = "18"
+version = "19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "graphql-core" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/13/60/3b8c93b3d5df873bd13bc8fe0a4021d5f7442ca7ee6b98c5152dd55e18c7/sgqlc-18.tar.gz", hash = "sha256:a09f76fb69a2760523144f8d3acbf06a1b3710f63bf87fbac142d3538b1d639b", size = 245818, upload-time = "2026-02-06T19:56:23.957Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9f/3d/092d840182f172fc5a152d52962e365bb44106fd079f0e4be512ccd9f2d8/sgqlc-19.tar.gz", hash = "sha256:9df7c4825468af5bd1a96f133f2489901c66db794ef46344b36144cc1171df35", size = 246953, upload-time = "2026-11-18T18:21:17.676Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/96/8a5b972de8ede610aa088360927411b05c50ebcd669e52b0a3bfd1ed3ed9/sgqlc-18-py3-none-any.whl", hash = "sha256:7af53b5c1aab4602a98a36d6d32bd641e33f602b9b72468885f2505c59c536af", size = 86121, upload-time = "2026-02-06T19:56:22.07Z" },
+    { url = "https://files.pythonhosted.org/packages/78/bf/671e42b2526ef00a5ce53a282e06b81ef90b9e868f706cbfcf70621ed0fa/sgqlc-19-py3-none-any.whl", hash = "sha256:2d948f106ac467e8155085a9fa1d87c478bbd65f6a996f122780158cba26ec7d", size = 86119, upload-time = "2026-11-18T18:21:16.238Z" },
 ]
 
 [[package]]

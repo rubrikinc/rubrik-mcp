@@ -740,13 +740,13 @@ rpds-py==0.30.0 \
     # via
     #   jsonschema
     #   referencing
-rsc-client==1.9.20261102 \
-    --hash=sha256:4ae0ef8e18220d4d09c37823c5e742ec97c0f01713ffe0f989a3bb375483a29f \
-    --hash=sha256:5a5ca3c4745315efc804c0eabebacc112f04147aee32b4ed6029514643bc5dc0
+rsc-client==1.10.20261116 \
+    --hash=sha256:666d863b8910ab33b5f79766dc00c7e30330431f90bc5252ab7be4c8baeef31f \
+    --hash=sha256:738f9c41e0dbc55d0759a82faa7150368622e8d0b259b229c3ceb193e2fa65bb
     # via rubrik-mcp
-sgqlc==18 \
-    --hash=sha256:7af53b5c1aab4602a98a36d6d32bd641e33f602b9b72468885f2505c59c536af \
-    --hash=sha256:a09f76fb69a2760523144f8d3acbf06a1b3710f63bf87fbac142d3538b1d639b
+sgqlc==19 \
+    --hash=sha256:2d948f106ac467e8155085a9fa1d87c478bbd65f6a996f122780158cba26ec7d \
+    --hash=sha256:9df7c4825468af5bd1a96f133f2489901c66db794ef46344b36144cc1171df35
     # via rsc-client
 shellingham==1.5.4 \
     --hash=sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686 \
