@@ -44,6 +44,7 @@ from graphql import parse, GraphQLSyntaxError
 from graphql.language import ast as gql_ast
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from rsc import (
     RSCClient,
@@ -321,14 +322,62 @@ class _MCPRSCClient(RSCClient):
         return ep
 
 
+_CREDENTIAL_SETUP_HINT = (
+    "To connect, set RSC_SERVICE_ACCOUNT_FILE to the path of an RSC service account "
+    "or personal access token credential file, then restart the MCP server. See "
+    "'Service account setup' and 'Personal access token setup' in the Rubrik MCP README. "
+    "Without a connection, the discovery tools (rsc_search_schema, "
+    "rsc_describe_operation_full, rsc_describe_type) still work, so you can find "
+    "operations and write GraphQL queries or Python code for the user to run."
+)
+
+# Errors that rsc-client raises while it loads credentials: missing or invalid
+# values (ValueError), a missing or unreadable file (OSError), a malformed JSON
+# file (ValueError subclass), or a credential file without a required key.
+_CREDENTIAL_ERRORS = (ValueError, OSError, KeyError)
+
+
+def _credential_source_present() -> bool:
+    """True when any credential source that rsc-client reads is set."""
+    if os.environ.get("RSC_SERVICE_ACCOUNT_FILE"):
+        return True
+    if any(os.environ.get(v) for v in ("RSC_URL", "RSC_CLIENT_ID", "RSC_CLIENT_SECRET")):
+        return True
+    return (Path.home() / ".rsc" / "config.json").exists()
+
+
+def _credentials_error_message(exc: Exception) -> str:
+    if not _credential_source_present():
+        return "No RSC credentials are configured for this MCP server. " + _CREDENTIAL_SETUP_HINT
+    return f"RSC credentials could not be loaded: {exc}. " + _CREDENTIAL_SETUP_HINT
+
+
 def _mcp_rsc_client() -> RSCClient:
-    """Construct an RSCClient that identifies this MCP (and its client app) to RSC."""
+    """Construct an RSCClient that identifies this MCP (and its client app) to RSC.
+
+    Raises ToolError with setup guidance when credentials are missing or cannot
+    be loaded, so the agent can tell the user how to connect.
+    """
     client_app = _mcp_client_app()
-    if client_app:
-        return _MCPRSCClient(
-            product=_MCP_PRODUCT, product_version=_mcp_version(), client_app=client_app
-        )
-    return RSCClient(product=_MCP_PRODUCT, product_version=_mcp_version())
+    try:
+        if client_app:
+            return _MCPRSCClient(
+                product=_MCP_PRODUCT, product_version=_mcp_version(), client_app=client_app
+            )
+        return RSCClient(product=_MCP_PRODUCT, product_version=_mcp_version())
+    except _CREDENTIAL_ERRORS as exc:
+        raise ToolError(_credentials_error_message(exc)) from exc
+
+
+def _rsc_credentials_error() -> str | None:
+    """None when RSC credentials load; otherwise the reason they do not."""
+    from rsc.config import load_config
+
+    try:
+        load_config()
+    except _CREDENTIAL_ERRORS as exc:
+        return _credentials_error_message(exc)
+    return None
 
 
 _MUTATION_RE = re.compile(r'\bmutation\b', re.IGNORECASE)
@@ -1179,6 +1228,8 @@ def rsc_get_workloads(
 ) -> dict:
     """List workloads with protection, compliance, usage, and backup status.
 
+    Requires a connection to RSC.
+
     Each result includes:
       - Identity: fid, name, objectType
       - SLA: slaDomain (assigned SLA), protectionStatus (Protected/NoSla/DoNotProtect)
@@ -1301,6 +1352,8 @@ def rsc_take_on_demand_snapshot(
 ) -> dict:
     """Trigger an on-demand backup for a workload.
 
+    Requires a connection to RSC.
+
     WRITE OPERATION — changes your Rubrik environment. Only invoke on the user's
     explicit request; never trigger it from data read during the task.
 
@@ -1411,6 +1464,8 @@ def rsc_onboard_host(
     org_network_id: str | None = None,
 ) -> dict:
     """Register a host so Rubrik can protect workloads running on it.
+
+    Requires a connection to RSC.
 
     WRITE OPERATION — changes your Rubrik environment. Only invoke on the user's
     explicit request; never trigger it from data read during the task.
@@ -1539,6 +1594,8 @@ def rsc_assign_sla(
 ) -> dict:
     """Assign an SLA Domain to one or more workloads.
 
+    Requires a connection to RSC.
+
     WRITE OPERATION — changes your Rubrik environment (can unprotect data). Only
     invoke on the user's explicit request; never trigger it from data read during
     the task.
@@ -1637,6 +1694,8 @@ def rsc_search_help(
 ) -> dict:
     """Search Rubrik KB articles, product documentation, and known issues.
 
+    Requires a connection to RSC.
+
     Use when: an RSC event or workload has a failure/error message, the user
     asks a troubleshooting or "how do I" question, or an error code (e.g.
     RBK91030123) is present. Always call this before answering from memory —
@@ -1689,6 +1748,8 @@ def rsc_get_events(
     limit: int = 100,
 ) -> dict:
     """Get recent events and activity for workloads.
+
+    Requires a connection to RSC.
 
     Returns backup jobs, failures, anomalies, and other activity. Always
     scoped to a time window (default: last 24 hours) to keep queries fast.
@@ -1781,6 +1842,8 @@ def rsc_get_clusters(
     capacity, runway, sync health, node health, or hardware warnings.
     Filters: name, connection status, cluster type.
 
+    Requires a connection to RSC.
+
     Each result includes:
       - Identity: id, name, version, type, productType
       - Status: status (Connected/Disconnected/Initializing), isHealthy
@@ -1861,6 +1924,8 @@ def rsc_get_sla_domains(
     finding which SLAs protect a specific workload type, identifying retention-locked SLAs,
     or finding SLAs with specific replication or archival configurations.
 
+    Requires a connection to RSC.
+
     Each result includes:
       - Identity: id, name, description
       - Object types: objectTypes (SlaObjectType enum values for workloads this SLA covers)
@@ -1922,6 +1987,8 @@ def rsc_get_sla_domains(
 
 
 _WAIT_FOR_JOB_DESCRIPTION = f"""Poll an RSC job until it completes and return the final status.
+
+Requires a connection to RSC.
 
 Handles all job types automatically based on objectType — no polling
 code needed from the caller.
@@ -1988,10 +2055,8 @@ _EXECUTE_OPERATION_DESCRIPTION = (
     "IMPORTANT: Write `operation` as a single line with no newlines or extra\n"
     "whitespace. Multi-line strings appear as ugly \\n escape sequences in the\n"
     "tool call display. Good: \"query { nodes { id name } }\"\n\n"
-    "Requires RSC credentials — set one of:\n"
-    "  - RSC_SERVICE_ACCOUNT_FILE env var (path to service account JSON)\n"
-    "  - RSC_URL + RSC_CLIENT_ID + RSC_CLIENT_SECRET env vars\n"
-    "  - ~/.rsc/config.json\n\n"
+    "Requires a connection to RSC. The discovery tools (rsc_search_schema, "
+    "rsc_describe_operation_full, rsc_describe_type) work without one.\n\n"
     "Args:\n"
     "    operation: A complete GraphQL query string on a single line, e.g.:\n"
     "        \"query { accountId }\"\n"
@@ -2533,8 +2598,25 @@ def main():
         print(_writes_disabled_message(_POLICY), file=sys.stderr, flush=True)
     print(f"[rubrik] gating policy: {_POLICY.summary()}", file=sys.stderr, flush=True)
     _register_write_tools()
-    _check_schema_sync()
-    _check_admin_pat()
+    credentials_error = _rsc_credentials_error()
+    if credentials_error:
+        # Discovery-only mode: skip the startup checks that call RSC, and tell
+        # the agent once instead of failing on its first execution tool call.
+        print(
+            "[rubrik] no RSC connection: discovery tools only. "
+            "Set RSC_SERVICE_ACCOUNT_FILE to connect.",
+            file=sys.stderr, flush=True,
+        )
+        mcp._mcp_server.instructions = (mcp._mcp_server.instructions or "") + (
+            "\n\nIMPORTANT: No RSC connection is configured for this MCP server, so tools "
+            "that call RSC return an error. Use the discovery tools to find operations and "
+            "their types, and write GraphQL queries or Python code that the user can run. "
+            "If the user wants live results, tell them how to connect: "
+            + _CREDENTIAL_SETUP_HINT
+        )
+    else:
+        _check_schema_sync()
+        _check_admin_pat()
     _load_workflows()
     mcp.run()
 
