@@ -28,7 +28,7 @@ Because the agent understands both queries and mutations from the schema index, 
 
 ### Execution
 
-With an RSC service account, the agent can run live GraphQL queries against your environment:
+With an RSC service account or a [personal access token](#personal-access-token-setup), the agent can run live GraphQL queries against your environment:
 
 - List workloads with protection status, compliance state, and backup history
 - Retrieve recent events and failures
@@ -42,7 +42,7 @@ Raw GraphQL execution is read-only. If you ask for a write operation not covered
 
 ### Built-in tools
 
-**Discovery** — no credentials required
+**Discovery:** no credentials required
 
 | Tool | What it does |
 |------|-------------|
@@ -50,7 +50,7 @@ Raw GraphQL execution is read-only. If you ask for a write operation not covered
 | `rsc_describe_operation_full` | Argument signature with all input/enum types expanded inline |
 | `rsc_describe_type` | Fields and values for a GraphQL type |
 
-**Execution** — service account required
+**Execution:** service account or personal access token required
 
 | Tool | What it does |
 |------|-------------|
@@ -65,7 +65,7 @@ Raw GraphQL execution is read-only. If you ask for a write operation not covered
 | `rsc_onboard_host` | Register a physical or virtual host |
 | `rsc_assign_sla` | Assign, unassign, or set do-not-protect on workloads |
 
-**Workflow management** — service account required
+**Workflow management:** service account or personal access token required
 
 | Tool | What it does |
 |------|-------------|
@@ -88,7 +88,7 @@ On the next restart, that tool appears alongside the built-in tools — a single
 ### Prerequisites
 
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (recommended), or Python 3.10 or later with pip
-- A Rubrik Security Cloud account with a service account (for execution tools only)
+- A Rubrik Security Cloud account with a service account or a personal access token (for execution tools only)
 
 ### Install via agent prompt
 
@@ -212,19 +212,57 @@ export RSC_CLIENT_SECRET=...
 
 **Option C — Config file at `~/.rsc/config.json`**
 
+Point the config file at a credential file:
+
 ```json
 {
+  "service_account_file": "/path/to/service_account.json"
+}
+```
+
+Or put the values in the config file:
+
+```json
+{
+  "url": "https://<your-rsc-domain>",
   "client_id": "client|...",
-  "client_secret": "...",
-  "access_token_uri": "https://<your-rsc-domain>/api/client_token"
+  "client_secret": "..."
 }
 ```
 
 ---
 
+## Personal access token setup
+
+A personal access token (PAT) is an API credential that belongs to one RSC user. The MCP server runs with that user's roles, and the RSC audit log records each call under that user. A PAT is a quick way to use the MCP server with your own access. For a shared or long-running setup, use a service account with a narrowly scoped role (see [Service account role recommendations](#service-account-role-recommendations)).
+
+To create a PAT, see [Personal access tokens](https://docs.rubrik.com/en-us/saas/saas/personal_access_tokens.html) in the Rubrik Security Cloud user guide. Your role needs the Personal Access Token permission, and PATs must be enabled for your RSC account. Download the JSON credential file when prompted. RSC shows the secret only once.
+
+The PAT credential file has the same keys as a service account file. The client ID starts with `pat|`, and `access_token_uri` points to `/api/pat_login`:
+
+```json
+{
+  "client_id": "pat|...",
+  "client_secret": "...",
+  "access_token_uri": "https://<your-rsc-domain>/api/pat_login"
+}
+```
+
+Give the file to the MCP server the same way as a service account file: set `RSC_SERVICE_ACCOUNT_FILE` to its path (Option A), or set `service_account_file` in `~/.rsc/config.json` (Option C). The server reads the login endpoint from `access_token_uri`, so no other setting is necessary.
+
+Option B (`RSC_URL`, `RSC_CLIENT_ID`, `RSC_CLIENT_SECRET`) does not work with a PAT. It always uses the service account login endpoint. Use the credential file.
+
+**Administrator PATs.** If the PAT belongs to an administrator, the server shows a warning at startup and writes it to the audit log, and the agent tells you about it once. An administrator's PAT gives the agent the administrator's full access. Use a user or service account with a more limited role.
+
+**Sessions.** The server caches its access token in `~/.rsc/` and uses it until it expires (12 hours by default), so one MCP server uses one PAT session. A PAT has a limited number of active sessions (3 by default). When another login with the same PAT goes over the limit, RSC ends the oldest session. Rotating or deactivating the PAT also ends its sessions. If tool calls then fail with an authentication error, delete the `token_cache_*.json` files in `~/.rsc/` and restart the MCP server. To avoid this, do not share one PAT between the MCP server and other scripts. For session limits and errors, see [Personal Access Tokens](https://developer.rubrik.com/Rubrik-Security-Cloud-API/authentication/#personal-access-tokens) on the Rubrik Developer Center.
+
+**PATs not enabled.** If PATs are not enabled for your RSC account, the first call that needs credentials fails with an error that says so (HTTP 403 from `/api/pat_login`).
+
+---
+
 ## Service account role recommendations
 
-The role you assign to the service account determines what the MCP server can access. Assign only what your workflows actually need.
+The role you assign to the service account determines what the MCP server can access. Assign only what your workflows actually need. A personal access token has the roles of its owner, so the same guidance applies to the user who owns the PAT.
 
 **For monitoring, reporting, and auditing** — assign a read-only role. This covers workload listing, compliance status, event history, and backup reporting. A read-only role cannot modify SLA assignments, trigger snapshots, or change any configuration. This is the right starting point for most users.
 
