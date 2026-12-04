@@ -67,7 +67,7 @@ graph TD
         RC["<b>RSCClient</b><br/>HTTP · OAuth2 token cache"]
     end
 
-    SA["<b>Service Account</b><br/>client_id · client_secret<br/><i>env var / ~/.rsc/config.json</i>"]
+    SA["<b>Service Account or PAT</b><br/>client_id · client_secret<br/><i>env var / ~/.rsc/config.json</i>"]
     API["<b>Rubrik Security Cloud</b><br/>GraphQL API"]
     SDL["<b>GraphQL Schema</b><br/><i>CI regenerates index on each release</i>"]
 
