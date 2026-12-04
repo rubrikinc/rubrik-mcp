@@ -12,7 +12,10 @@ from mcp.server.fastmcp.exceptions import ToolError
 
 import rubrik.server as server
 
-CREDENTIAL_ENV_VARS = ("RSC_SERVICE_ACCOUNT_FILE", "RSC_URL", "RSC_CLIENT_ID", "RSC_CLIENT_SECRET")
+CREDENTIAL_ENV_VARS = (
+    "RSC_SERVICE_ACCOUNT_FILE", "RSC_URL", "RSC_CLIENT_ID", "RSC_CLIENT_SECRET",
+    "RSC_CA_CERT_FILE", "RSC_INSECURE_HTTP",
+)
 
 
 @pytest.fixture
@@ -20,8 +23,8 @@ def no_credentials(monkeypatch, tmp_path):
     """No credential env vars and an empty home directory (no ~/.rsc/config.json)."""
     for var in CREDENTIAL_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    # server.Path and rsc.config.Path are the same pathlib.Path class.
     monkeypatch.setattr(server.Path, "home", staticmethod(lambda: tmp_path))
-    monkeypatch.setattr("rsc.config.Path.home", staticmethod(lambda: tmp_path))
     return tmp_path
 
 
@@ -61,6 +64,17 @@ def test_client_with_incomplete_credential_file_reports_load_error(no_credential
     assert "access_token_uri" in str(exc.value)
 
 
+def test_client_with_credential_file_missing_key_names_the_key(no_credentials, monkeypatch):
+    path = no_credentials / "sa.json"
+    path.write_text(json.dumps({
+        "client_secret": "s", "access_token_uri": "https://example.my.rubrik.com/api/client_token",
+    }))
+    path.chmod(0o600)
+    monkeypatch.setenv("RSC_SERVICE_ACCOUNT_FILE", str(path))
+    with pytest.raises(ToolError, match="missing key 'client_id'"):
+        server._mcp_rsc_client()
+
+
 @pytest.mark.parametrize("token_path", ["api/client_token", "api/pat_login"])
 def test_credentials_error_is_none_with_valid_file(no_credentials, monkeypatch, token_path):
     path = no_credentials / "cred.json"
@@ -70,7 +84,7 @@ def test_credentials_error_is_none_with_valid_file(no_credentials, monkeypatch, 
     }))
     path.chmod(0o600)
     monkeypatch.setenv("RSC_SERVICE_ACCOUNT_FILE", str(path))
-    assert server._rsc_credentials_error() is None
+    assert server._rsc_credentials_problem() is None
 
 
 def test_execute_operation_query_without_credentials(no_credentials):
@@ -112,8 +126,23 @@ def test_main_without_credentials_runs_discovery_only(no_credentials, capsys):
     assert "no RSC connection: discovery tools only" in capsys.readouterr().err
 
 
+def test_main_with_broken_credentials_reports_the_reason(no_credentials, monkeypatch, capsys):
+    monkeypatch.setenv("RSC_SERVICE_ACCOUNT_FILE", str(no_credentials / "typo.json"))
+    sync, admin = _run_main()
+    sync.assert_not_called()
+    admin.assert_not_called()
+    instructions = server.mcp._mcp_server.instructions
+    assert "configured for this MCP server but could not be loaded" in instructions
+    assert "typo.json" in instructions
+    assert "No RSC connection is configured" not in instructions
+    err = capsys.readouterr().err
+    assert "RSC credentials could not be loaded" in err
+    assert "typo.json" in err
+    assert "Set RSC_SERVICE_ACCOUNT_FILE to connect" not in err
+
+
 def test_main_with_credentials_runs_startup_checks(no_credentials):
-    with patch.object(server, "_rsc_credentials_error", return_value=None):
+    with patch.object(server, "_rsc_credentials_problem", return_value=None):
         sync, admin = _run_main()
     sync.assert_called_once()
     admin.assert_called_once()

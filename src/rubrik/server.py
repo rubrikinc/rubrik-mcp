@@ -338,7 +338,12 @@ _CREDENTIAL_ERRORS = (ValueError, OSError, KeyError)
 
 
 def _credential_source_present() -> bool:
-    """True when any credential source that rsc-client reads is set."""
+    """True when any credential source that rsc-client reads is set.
+
+    Mirrors the sources that rsc.config.load_config() reads:
+    RSC_SERVICE_ACCOUNT_FILE, the RSC_URL / RSC_CLIENT_ID / RSC_CLIENT_SECRET
+    variables, and ~/.rsc/config.json. Keep the two in sync.
+    """
     if os.environ.get("RSC_SERVICE_ACCOUNT_FILE"):
         return True
     if any(os.environ.get(v) for v in ("RSC_URL", "RSC_CLIENT_ID", "RSC_CLIENT_SECRET")):
@@ -346,10 +351,18 @@ def _credential_source_present() -> bool:
     return (Path.home() / ".rsc" / "config.json").exists()
 
 
+def _credentials_reason(exc: Exception) -> str:
+    """A short reason for a credential load error."""
+    if isinstance(exc, KeyError):
+        # str(KeyError) is just the quoted key, e.g. "'client_id'".
+        return f"missing key {exc}"
+    return str(exc)
+
+
 def _credentials_error_message(exc: Exception) -> str:
     if not _credential_source_present():
         return "No RSC credentials are configured for this MCP server. " + _CREDENTIAL_SETUP_HINT
-    return f"RSC credentials could not be loaded: {exc}. " + _CREDENTIAL_SETUP_HINT
+    return f"RSC credentials could not be loaded: {_credentials_reason(exc)}. " + _CREDENTIAL_SETUP_HINT
 
 
 def _mcp_rsc_client() -> RSCClient:
@@ -369,14 +382,14 @@ def _mcp_rsc_client() -> RSCClient:
         raise ToolError(_credentials_error_message(exc)) from exc
 
 
-def _rsc_credentials_error() -> str | None:
-    """None when RSC credentials load; otherwise the reason they do not."""
+def _rsc_credentials_problem() -> Exception | None:
+    """None when RSC credentials load; otherwise the error that stopped them."""
     from rsc.config import load_config
 
     try:
         load_config()
     except _CREDENTIAL_ERRORS as exc:
-        return _credentials_error_message(exc)
+        return exc
     return None
 
 
@@ -2598,21 +2611,33 @@ def main():
         print(_writes_disabled_message(_POLICY), file=sys.stderr, flush=True)
     print(f"[rubrik] gating policy: {_POLICY.summary()}", file=sys.stderr, flush=True)
     _register_write_tools()
-    credentials_error = _rsc_credentials_error()
-    if credentials_error:
+    credentials_problem = _rsc_credentials_problem()
+    if credentials_problem is not None:
         # Discovery-only mode: skip the startup checks that call RSC, and tell
         # the agent once instead of failing on its first execution tool call.
-        print(
-            "[rubrik] no RSC connection: discovery tools only. "
-            "Set RSC_SERVICE_ACCOUNT_FILE to connect.",
-            file=sys.stderr, flush=True,
-        )
+        if _credential_source_present():
+            reason = _credentials_reason(credentials_problem)
+            print(
+                f"[rubrik] RSC credentials could not be loaded: {reason}. "
+                "Discovery tools only until this is fixed.",
+                file=sys.stderr, flush=True,
+            )
+            state = (
+                "RSC credentials are configured for this MCP server but could not be "
+                f"loaded ({reason})"
+            )
+        else:
+            print(
+                "[rubrik] no RSC connection: discovery tools only. "
+                "Set RSC_SERVICE_ACCOUNT_FILE to connect.",
+                file=sys.stderr, flush=True,
+            )
+            state = "No RSC connection is configured for this MCP server"
         mcp._mcp_server.instructions = (mcp._mcp_server.instructions or "") + (
-            "\n\nIMPORTANT: No RSC connection is configured for this MCP server, so tools "
-            "that call RSC return an error. Use the discovery tools to find operations and "
-            "their types, and write GraphQL queries or Python code that the user can run. "
-            "If the user wants live results, tell them how to connect: "
-            + _CREDENTIAL_SETUP_HINT
+            f"\n\nIMPORTANT: {state}, so tools that call RSC return an error. Use the "
+            "discovery tools to find operations and their types, and write GraphQL queries "
+            "or Python code that the user can run. If the user wants live results, tell "
+            "them how to connect: " + _CREDENTIAL_SETUP_HINT
         )
     else:
         _check_schema_sync()
