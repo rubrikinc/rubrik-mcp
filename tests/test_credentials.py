@@ -114,7 +114,7 @@ def _run_main():
          patch.object(server, "_check_schema_sync") as sync, \
          patch.object(server, "_check_admin_pat") as admin, \
          patch.object(server.mcp, "run"):
-        server.main()
+        server.main([])
     return sync, admin
 
 
