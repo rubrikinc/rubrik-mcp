@@ -29,7 +29,21 @@ def test_factory_passes_client_app_when_known():
         server._mcp_rsc_client()
 
     mock_client.assert_called_once_with(
-        product="rubrik-mcp", product_version="1.2.3", client_app="claude-code/2.1.0"
+        product="rubrik-mcp", product_version="1.2.3", client_app="claude-code/2.1.0",
+        transport=None,
+    )
+
+
+def test_factory_passes_transport_over_http():
+    with patch.object(server, "_MCPRSCClient") as mock_client, \
+         patch.object(server, "_TRANSPORT_TOKEN", "transport/http"), \
+         patch.object(server, "_mcp_version", return_value="1.2.3"), \
+         patch.object(server, "_mcp_client_app", return_value=None):
+        server._mcp_rsc_client()
+
+    mock_client.assert_called_once_with(
+        product="rubrik-mcp", product_version="1.2.3", client_app=None,
+        transport="transport/http",
     )
 
 
@@ -134,6 +148,20 @@ def test_client_app_appended_to_user_agent():
         # The attributable SDK headers are untouched.
         assert with_app.endpoint.base_headers["Sdk-Language"] == "rubrik-mcp"
         assert with_app.endpoint.base_headers["Sdk-Version"] == "1.2.3"
+
+
+def test_transport_token_precedes_client_app_in_user_agent():
+    with patch("rsc.client.load_config", return_value=SimpleNamespace(url="https://x", ca_cert_path=None)), \
+         patch("rsc.client.TokenManager") as tm:
+        tm.return_value.get_token.return_value = "t"
+        client = server._MCPRSCClient(product="rubrik-mcp", product_version="1.2.3",
+                                      client_app="cursor/1.0", transport="transport/http")
+        ua = client.endpoint.base_headers["User-Agent"]
+        assert ua.endswith(") transport/http cursor/1.0")
+        # A second read does not append the tokens again.
+        assert client.endpoint.base_headers["User-Agent"].count("transport/http") == 1
+        # Sdk-Language stays bare, so existing usage queries keep matching.
+        assert client.endpoint.base_headers["Sdk-Language"] == "rubrik-mcp"
 
 
 def test_product_name_is_bare_rubrik_mcp():

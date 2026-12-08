@@ -390,19 +390,26 @@ def _client_app_token(info: Any) -> str | None:
     return f"{name}/{ver}" if ver else name
 
 
-class _MCPRSCClient(RSCClient):
-    """RSCClient that appends the connected MCP client app to the User-Agent."""
+# Extra User-Agent token naming the transport. Set to "transport/http" by main()
+# in HTTP mode so RSC usage data can tell HTTP deployments apart from stdio.
+# stdio sends no token, so its User-Agent matches earlier releases.
+_TRANSPORT_TOKEN: str | None = None
 
-    def __init__(self, *args, client_app: str | None = None, **kwargs):
+
+class _MCPRSCClient(RSCClient):
+    """RSCClient that appends the transport and the connected MCP client app to the User-Agent."""
+
+    def __init__(self, *args, client_app: str | None = None, transport: str | None = None, **kwargs):
         super().__init__(*args, **kwargs)
-        self._client_app = client_app
+        self._ua_suffix = " ".join(t for t in (transport, client_app) if t)
 
     @property
     def endpoint(self):
         ep = super().endpoint
-        if self._client_app:
+        if self._ua_suffix:
             ua = ep.base_headers.get("User-Agent", "")
-            ep.base_headers["User-Agent"] = f"{ua} {self._client_app}".strip()
+            if not ua.endswith(self._ua_suffix):
+                ep.base_headers["User-Agent"] = f"{ua} {self._ua_suffix}".strip()
         return ep
 
 
@@ -473,8 +480,8 @@ def _mcp_rsc_client() -> RSCClient:
         kwargs["service_account_file"] = sa_file
         _note_audit(rsc_credential="read_only")
     try:
-        if client_app:
-            return _MCPRSCClient(client_app=client_app, **kwargs)
+        if client_app or _TRANSPORT_TOKEN:
+            return _MCPRSCClient(client_app=client_app, transport=_TRANSPORT_TOKEN, **kwargs)
         return RSCClient(**kwargs)
     except _CREDENTIAL_ERRORS as exc:
         raise ToolError(_credentials_error_message(exc)) from exc
@@ -2936,6 +2943,8 @@ def main(argv: list[str] | None = None):
     args = _parse_args(argv)
     print("[rubrik] starting", file=sys.stderr, flush=True)
     if args.transport == "http":
+        global _TRANSPORT_TOKEN
+        _TRANSPORT_TOKEN = "transport/http"
         from rubrik import http_auth
         try:
             _configure_http(args)
