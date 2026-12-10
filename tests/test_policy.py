@@ -641,6 +641,39 @@ def test_rsc_save_workflow_is_marked_destructive():
     assert tool.annotations.destructiveHint is True
 
 
+def test_write_tool_annotations():
+    ann = server._WRITE_TOOL_ANNOTATIONS
+    assert set(ann) == set(server.policy.WRITE_TOOL_NAMES)
+    # Can stop protection or shorten retention of existing snapshots.
+    assert ann["rsc_assign_sla"].destructiveHint is True
+    # Additive tools stay non-destructive.
+    assert ann["rsc_take_on_demand_snapshot"].destructiveHint is False
+    assert ann["rsc_onboard_host"].destructiveHint is False
+    for name, a in ann.items():
+        assert a.readOnlyHint is False, name
+        # Not safe to retry automatically: a repeat snapshot is a second job.
+        assert a.idempotentHint is False, name
+        # All reach systems outside RSC (clusters, vCenter, hosts).
+        assert a.openWorldHint is True, name
+
+
+def test_enabled_write_tools_register_with_their_own_annotations(monkeypatch):
+    from mcp.server.fastmcp import FastMCP
+    fresh = FastMCP("rubrik-annotations-test")
+    monkeypatch.setattr(server, "mcp", fresh)
+    monkeypatch.setattr(server, "_TOOL_REGISTRY", dict(server._TOOL_REGISTRY))
+
+    class AllOn:
+        def write_tool_enabled(self, name):
+            return True
+    monkeypatch.setattr(server, "_get_policy", lambda: AllOn())
+    server._register_write_tools()
+    for name, want in server._WRITE_TOOL_ANNOTATIONS.items():
+        tool = fresh._tool_manager.get_tool(name)
+        assert tool is not None, name
+        assert tool.annotations == want, name
+
+
 def test_list_workflows_wraps_description_preview_with_short_marker(monkeypatch, tmp_path):
     # rsc_list_workflows is a second channel (a tool-call result, not
     # tools/list metadata) through which an unwrapped description would reach

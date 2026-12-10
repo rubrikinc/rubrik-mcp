@@ -357,6 +357,46 @@ def test_assign_sla_requires_sla_id_for_protect():
         with pytest.raises(ValueError, match="sla_id is required"):
             server.rsc_assign_sla(object_ids=["fid-1"])          # default assign_type=protectWithSlaId
 
+
+def _assign_sla_payload(**kwargs):
+    """Call rsc_assign_sla with a mocked client; return the GraphQL input sent."""
+    inst = MagicMock()
+    inst.execute.return_value = {"data": {"assignSla": {"success": True}}}
+    with patch.object(server, "RSCClient", return_value=inst):
+        server.rsc_assign_sla(object_ids=["fid-1"], **kwargs)
+    return inst.execute.call_args[1]["variables"]["input"]
+
+
+def test_assign_sla_requires_an_explicit_existing_snapshots_choice():
+    # No default: the agent must ask the user. Nothing is sent to RSC.
+    for kwargs in ({"sla_id": "sla-1"}, {"assign_type": "noAssignment"}):
+        inst = MagicMock()
+        with patch.object(server, "RSCClient", return_value=inst):
+            with pytest.raises(ValueError, match="should_apply_to_existing_snapshots is required"):
+                server.rsc_assign_sla(object_ids=["fid-1"], **kwargs)
+        inst.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("choice", [True, False])
+def test_assign_sla_sends_the_choice_explicitly(choice):
+    # RSC's default for an omitted flag differs by workload type, so the
+    # choice is always sent, false as well as true.
+    payload = _assign_sla_payload(sla_id="sla-1", should_apply_to_existing_snapshots=choice)
+    assert payload["shouldApplyToExistingSnapshots"] is choice
+    payload = _assign_sla_payload(assign_type="noAssignment", should_apply_to_existing_snapshots=choice)
+    assert payload["shouldApplyToExistingSnapshots"] is choice
+
+
+def test_assign_sla_do_not_protect_omits_flag():
+    # RSC rejects shouldApplyToExistingSnapshots with doNotProtect.
+    payload = _assign_sla_payload(assign_type="doNotProtect")
+    assert "shouldApplyToExistingSnapshots" not in payload
+
+
+def test_assign_sla_do_not_protect_with_retroactive_is_invalid():
+    with pytest.raises(ValueError, match="cannot be used with assign_type='doNotProtect'"):
+        _assign_sla_payload(assign_type="doNotProtect", should_apply_to_existing_snapshots=True)
+
 # ── 10. rsc_get_workloads filter validation ───────────────────────────────────
 
 def test_get_workloads_rejects_invalid_object_state():

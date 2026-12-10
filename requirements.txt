@@ -740,9 +740,9 @@ rpds-py==0.30.0 \
     # via
     #   jsonschema
     #   referencing
-rsc-client==1.10.20261116 \
-    --hash=sha256:666d863b8910ab33b5f79766dc00c7e30330431f90bc5252ab7be4c8baeef31f \
-    --hash=sha256:738f9c41e0dbc55d0759a82faa7150368622e8d0b259b229c3ceb193e2fa65bb
+rsc-client==1.10.20261130 \
+    --hash=sha256:3d61098d15746fdc6dfbf49b98ba9169a7e1bbf132ef92bb3cc668d581949bc7 \
+    --hash=sha256:ca4769a005f6a1cb7cffde8ce4ebfcaa49e88fd87d51abf04ddb46da9f01c043
     # via rubrik-mcp
 sgqlc==19 \
     --hash=sha256:2d948f106ac467e8155085a9fa1d87c478bbd65f6a996f122780158cba26ec7d \

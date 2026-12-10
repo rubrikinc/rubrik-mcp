@@ -28,7 +28,7 @@ These tools work entirely offline using a pre-built index of the RSC schema. No 
 | `rsc_search_help` | Search KB articles, product documentation, and known issues by keyword |
 | `rsc_take_on_demand_snapshot` | Trigger an on-demand backup for a workload |
 | `rsc_wait_for_job` | Poll a backup job until it completes |
-| `rsc_assign_sla` | Assign an SLA domain to one or more workloads |
+| `rsc_assign_sla` | Assign an SLA domain to one or more workloads. Requires an explicit choice of whether the new retention applies to existing snapshots. |
 | `rsc_onboard_host` | Register a host so Rubrik can protect workloads running on it |
 
 ### Community workflow examples
