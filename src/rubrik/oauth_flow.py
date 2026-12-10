@@ -268,24 +268,49 @@ class CimdResolver:
         return client_id.startswith("https://")
 
     @staticmethod
-    def _check_host(url: str) -> None:
+    def check_url(url: str) -> None:
+        """Syntax check only: a plain https URL with a host and no credentials."""
         u = urlparse(url)
         if u.scheme != "https" or not u.hostname or u.username or u.password:
             raise OAuthError("invalid_client", "client ID metadata URL must be a plain https URL")
+
+    @staticmethod
+    def _check_host(url: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        """Resolve the host once and return an address to connect to.
+
+        Every address must be public. The caller connects to the returned
+        address, so a second DNS lookup (DNS rebinding) cannot send the
+        request somewhere else.
+        """
+        CimdResolver.check_url(url)
+        u = urlparse(url)
         try:
             infos = socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)
         except socket.gaierror:
             raise OAuthError("invalid_client", "client ID metadata host does not resolve")
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if not ip.is_global:
-                raise OAuthError("invalid_client", "client ID metadata host is not a public address")
+        addresses = [ipaddress.ip_address(info[4][0]) for info in infos]
+        if not addresses or not all(ip.is_global for ip in addresses):
+            raise OAuthError("invalid_client", "client ID metadata host is not a public address")
+        return addresses[0]
+
+    @staticmethod
+    def _pinned_request(url: str, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> tuple[str, dict[str, str], dict[str, Any]]:
+        """URL, headers and httpx extensions that connect to `ip` but keep the
+        original host name for the Host header, SNI and certificate checks."""
+        u = urlparse(url)
+        host = u.hostname or ""
+        addr = f"[{ip}]" if ip.version == 6 else str(ip)
+        netloc = f"{addr}:{u.port}" if u.port else addr
+        pinned = u._replace(netloc=netloc).geturl()
+        host_header = f"{host}:{u.port}" if u.port else host
+        return pinned, {"Accept": "application/json", "Host": host_header}, {"sni_hostname": host}
 
     def _http_fetch(self, url: str) -> dict[str, Any]:
         import httpx
-        self._check_host(url)
+        ip = self._check_host(url)
+        pinned, headers, extensions = self._pinned_request(url, ip)
         with httpx.Client(timeout=5, follow_redirects=False) as c:
-            r = c.get(url, headers={"Accept": "application/json"})
+            r = c.get(pinned, headers=headers, extensions=extensions)
         if r.status_code != 200 or len(r.content) > 64 * 1024:
             raise OAuthError("invalid_client", "could not read the client ID metadata document")
         return r.json()
@@ -479,6 +504,16 @@ class InteractiveAuth:
             return await self._consent_decision(request)
         q = dict(request.query_params)
         client_id, redirect_uri = q.get("client_id", ""), q.get("redirect_uri", "")
+        # A CIMD client means an outbound fetch of a caller-chosen URL. Do not
+        # let anonymous callers trigger it: check the syntax only, sign the
+        # user in first, and fetch when they come back to this URL.
+        if self.cimd.is_cimd(client_id) and not self._session(request):
+            try:
+                self.cimd.check_url(client_id)
+            except OAuthError as exc:
+                return _page("Cannot connect", f"<p>{html.escape(exc.description)}</p>", 400)
+            return RedirectResponse(f"/login?{urlencode({'next': str(request.url.path) + '?' + request.url.query})}",
+                                    status_code=302)
         # Until the client and redirect URI are known good, show errors here
         # rather than redirecting anywhere.
         try:

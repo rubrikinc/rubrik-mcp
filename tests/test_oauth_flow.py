@@ -237,9 +237,24 @@ def test_wrong_verifier_and_code_reuse(app):
     assert r.json()["error"] == "invalid_grant"
 
 
+def _sign_in(ctx, groups=None):
+    """Sign in through /login only, so later /authorize calls have a session."""
+    c = ctx.client
+    r = c.get("/login")
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    ctx.idp.nonce = q["nonce"][0]
+    ctx.idp.claims = {"groups": groups or []}
+    r = c.get("/callback?" + urlencode({"code": "idp-code", "state": q["state"][0]}))
+    assert r.status_code == 302, r.text
+
+
 def test_unregistered_redirect_uri_is_not_followed(app):
     _, challenge = _pkce()
     params = _authorize_params(challenge, redirect_uri="https://evil.example.com/cb")
+    # Before sign-in, a CIMD client goes to the local sign-in page only.
+    r = app.client.get("/authorize?" + urlencode(params))
+    assert r.status_code == 302 and r.headers["location"].startswith("/login?")
+    _sign_in(app)
     r = app.client.get("/authorize?" + urlencode(params))
     assert r.status_code == 400 and "location" not in r.headers
 
@@ -247,8 +262,28 @@ def test_unregistered_redirect_uri_is_not_followed(app):
 def test_pkce_required(app):
     params = _authorize_params("x")
     params.pop("code_challenge_method")
+    _sign_in(app)
     r = app.client.get("/authorize?" + urlencode(params))
     assert r.status_code == 302 and "error=invalid_request" in r.headers["location"]
+
+
+def test_cimd_is_not_fetched_before_sign_in(app):
+    fetched = []
+    app.interactive.cimd = oauth_flow.CimdResolver(fetch=lambda url: fetched.append(url) or _cimd_doc(url))
+    _, challenge = _pkce()
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge)))
+    assert r.status_code == 302 and r.headers["location"].startswith("/login?")
+    assert fetched == []
+    _sign_in(app)
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge)))
+    assert r.status_code == 200 and fetched == [CIMD_ID]
+
+
+def test_cimd_url_syntax_is_checked_before_sign_in(app):
+    _, challenge = _pkce()
+    params = _authorize_params(challenge, client_id="https://user:pw@client.example.com/meta")
+    r = app.client.get("/authorize?" + urlencode(params))
+    assert r.status_code == 400 and "location" not in r.headers
 
 
 def test_unknown_client(app):
@@ -337,6 +372,59 @@ def test_cimd_document_must_match():
 def test_cimd_refuses_private_or_plain_http(url):
     with pytest.raises(http_auth.OAuthError):
         oauth_flow.CimdResolver._check_host(url)
+
+
+def _fake_getaddrinfo(*ips):
+    def fake(host, port, proto=0):
+        return [(None, None, None, "", (ip, port)) for ip in ips]
+    return fake
+
+
+def test_cimd_check_host_returns_the_checked_public_address(monkeypatch):
+    monkeypatch.setattr(oauth_flow.socket, "getaddrinfo", _fake_getaddrinfo("93.184.216.34"))
+    assert str(oauth_flow.CimdResolver._check_host("https://client.example.com/meta")) == "93.184.216.34"
+
+
+def test_cimd_refuses_a_host_with_any_private_address(monkeypatch):
+    monkeypatch.setattr(oauth_flow.socket, "getaddrinfo", _fake_getaddrinfo("93.184.216.34", "10.0.0.5"))
+    with pytest.raises(http_auth.OAuthError):
+        oauth_flow.CimdResolver._check_host("https://client.example.com/meta")
+
+
+@pytest.mark.parametrize("url,ip,want_url,want_host", [
+    ("https://client.example.com/oauth/meta.json?x=1", "93.184.216.34",
+     "https://93.184.216.34/oauth/meta.json?x=1", "client.example.com"),
+    ("https://client.example.com:8443/meta", "93.184.216.34",
+     "https://93.184.216.34:8443/meta", "client.example.com:8443"),
+    ("https://client.example.com/meta", "2606:2800:220:1::1",
+     "https://[2606:2800:220:1::1]/meta", "client.example.com"),
+])
+def test_cimd_request_is_pinned_to_the_checked_address(url, ip, want_url, want_host):
+    import ipaddress
+    pinned, headers, ext = oauth_flow.CimdResolver._pinned_request(url, ipaddress.ip_address(ip))
+    assert pinned == want_url
+    assert headers["Host"] == want_host
+    # SNI and certificate checks still use the original host name.
+    assert ext == {"sni_hostname": "client.example.com"}
+
+
+def test_cimd_fetch_connects_to_the_checked_address(monkeypatch):
+    import httpx
+    monkeypatch.setattr(oauth_flow.socket, "getaddrinfo", _fake_getaddrinfo("93.184.216.34"))
+    seen = {}
+
+    def handler(request):
+        seen["url"] = str(request.url)
+        seen["host"] = request.headers["host"]
+        seen["sni"] = request.extensions.get("sni_hostname")
+        return httpx.Response(200, json={"client_id": CIMD_ID, "redirect_uris": [CLIENT_CB]})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
+    doc = oauth_flow.CimdResolver()._http_fetch(CIMD_ID)
+    assert doc["client_id"] == CIMD_ID
+    assert seen == {"url": "https://93.184.216.34/oauth/metadata.json", "host": "client.example.com",
+                    "sni": "client.example.com"}
 
 
 # --- configuration ---------------------------------------------------------------
