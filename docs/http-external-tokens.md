@@ -30,8 +30,8 @@ keeps no sign-in state. You can run as many replicas as you need.
    | `RUBRIK_MCP_EXTERNAL_AUDIENCE` | no | The audience that tokens must have. Default: `<issuer>/mcp`. |
    | `RUBRIK_MCP_EXTERNAL_JWKS_URI` | no | The URL of the issuer's signing keys, if the issuer publishes no discovery document. The server uses these keys to check token signatures. |
    | `RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM` | no | The claim that holds groups. Default `groups`. |
-   | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. Also add `rsc.write` to `RUBRIK_MCP_SCOPES`. |
-   | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. Also add `rsc.workflows.admin` to `RUBRIK_MCP_SCOPES`. |
+   | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. |
+   | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. |
 
    You can also put `rsc.*` values in the token's `scope` or `scp` claim. The
    server honors them, up to `RUBRIK_MCP_SCOPES`.

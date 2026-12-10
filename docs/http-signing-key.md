@@ -2,7 +2,8 @@
 
 You need this page for [SSO sign-in](http-sso.md) and for
 [Okta Cross App Access](http-okta-xaa.md). You do not need it if all tokens
-come from a [gateway or token service](http-external-tokens.md).
+come from a [gateway or token service](http-external-tokens.md). In that case
+the server signs no tokens and writes no key file.
 
 ## What the key does
 
@@ -18,38 +19,48 @@ Rubrik and your identity provider, has it or needs it.
 > server, for any user and any scope. Keep it in a secret store, not in a
 > shared folder or an image.
 
-## Steps
+## Choose how to supply the key
 
-1. Create the key. Use one of these methods:
+| Setup | What to do |
+|-------|------------|
+| One server, one replica, persistent config folder | Nothing. The server creates `xaa-signing-key.pem` in its config folder on first start and uses it after that. |
+| More than one replica, or a container platform | Create the key once, keep it in your secret store, and give it to every replica with `RUBRIK_MCP_SIGNING_KEY_FILE`. Follow the steps below. |
 
-   - Start the server once. It creates `xaa-signing-key.pem` in its config
-     folder with mode `0600`.
-   - Create the key yourself:
+## Steps for a shared key
 
-     ```bash
-     openssl ecparam -name prime256v1 -genkey -noout \
-       | openssl pkcs8 -topk8 -nocrypt -out xaa-signing-key.pem
-     chmod 600 xaa-signing-key.pem
-     ```
+1. Create the key:
+
+   ```bash
+   openssl ecparam -name prime256v1 -genkey -noout \
+     | openssl pkcs8 -topk8 -nocrypt -out signing-key.pem
+   chmod 600 signing-key.pem
+   ```
 
    *This does:* makes one EC P-256 private key. *Why:* the server signs its
-   tokens with ES256, which uses this type of key.
+   tokens with ES256, which needs a P-256 key. The server refuses other key
+   types.
 
 2. Put the key in your secret store. For Kubernetes:
 
    ```bash
-   kubectl create secret generic rubrik-mcp-signing-key --from-file=xaa-signing-key.pem
+   kubectl create secret generic rubrik-mcp-signing-key --from-file=signing-key.pem
    ```
 
-3. Give the same key to every replica of the server, at
-   `$RUBRIK_MCP_CONFIG_DIR/xaa-signing-key.pem`.
+3. Mount the secret into every replica, and set `RUBRIK_MCP_SIGNING_KEY_FILE`
+   to the path of the mounted file.
 
-   *Why:* if each replica makes its own key, a token from one replica fails on
+   For Kubernetes, set the volume's `defaultMode` to `0400`, or to `0440` with
+   `fsGroup` if the container does not run as the file's owner.
+
+   *This does:* every replica signs and checks tokens with the same key.
+   *Why:* if each replica uses its own key, a token from one replica fails on
    the next one, and users see random sign-in errors behind the load balancer.
-   If the folder is not persistent, each restart makes a new key, and all
-   clients must sign in again.
 
-4. To change the key, replace the file on all replicas and restart them.
+> **Note:** the server refuses to start if other users can read the key file,
+> or if its group can write it. With `RUBRIK_MCP_SIGNING_KEY_FILE` set, the
+> server never creates the key. A missing file stops the server with an error.
+
+4. To change the key, replace the secret, and restart all replicas.
 
    *This does:* makes all current tokens invalid. Clients get new tokens on
    their next request.

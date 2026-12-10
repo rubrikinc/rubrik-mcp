@@ -169,6 +169,94 @@ def test_signing_key_persists_with_0600(tmp_path):
     assert oct((tmp_path / "xaa-signing-key.pem").stat().st_mode & 0o777) == "0o600"
 
 
+def _write_key(path, key=None, mode=0o600):
+    from cryptography.hazmat.primitives import serialization
+    key = key or ec.generate_private_key(ec.SECP256R1())
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()))
+    path.chmod(mode)
+    return key
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o604, 0o620, 0o666])
+def test_signing_key_with_loose_mode_is_refused(tmp_path, mode):
+    _write_key(tmp_path / "xaa-signing-key.pem", mode=mode)
+    with pytest.raises(http_auth.AuthConfigError, match="chmod 600"):
+        http_auth.load_or_create_signing_key(tmp_path)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o400, 0o440])
+def test_signing_key_with_owner_or_group_read_is_accepted(tmp_path, mode):
+    k = _write_key(tmp_path / "k.pem", mode=mode)
+    assert http_auth.load_signing_key(tmp_path / "k.pem").private_numbers() == k.private_numbers()
+
+
+def test_signing_key_must_be_p256(tmp_path):
+    _write_key(tmp_path / "k.pem", key=ec.generate_private_key(ec.SECP384R1()))
+    with pytest.raises(http_auth.AuthConfigError, match="P-256"):
+        http_auth.load_signing_key(tmp_path / "k.pem")
+    (tmp_path / "junk.pem").write_text("not a key")
+    (tmp_path / "junk.pem").chmod(0o600)
+    with pytest.raises(http_auth.AuthConfigError, match="PEM"):
+        http_auth.load_signing_key(tmp_path / "junk.pem")
+
+
+def test_explicit_signing_key_file_is_loaded_and_never_created(tmp_path):
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
+    secret = tmp_path / "secret" / "signing.pem"
+    secret.parent.mkdir()
+    env = {"RUBRIK_MCP_SIGNING_KEY_FILE": str(secret)}
+    with pytest.raises(http_auth.AuthConfigError, match="does not exist"):
+        http_auth.signing_key_for(cfg, env, config_dir=tmp_path)
+    assert not secret.exists() and not (tmp_path / "xaa-signing-key.pem").exists()
+    k = _write_key(secret)
+    assert http_auth.signing_key_for(cfg, env, config_dir=tmp_path).private_numbers() == k.private_numbers()
+    assert not (tmp_path / "xaa-signing-key.pem").exists()
+
+
+def test_without_explicit_file_the_config_dir_key_is_used(tmp_path):
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
+    k1 = http_auth.signing_key_for(cfg, {}, config_dir=tmp_path)
+    assert (tmp_path / "xaa-signing-key.pem").exists()
+    assert http_auth.signing_key_for(cfg, {}, config_dir=tmp_path).private_numbers() == k1.private_numbers()
+
+
+def test_external_tokens_only_server_writes_no_key(tmp_path):
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER,
+                                        "RUBRIK_MCP_EXTERNAL_ISSUERS": "https://login.example.com"})
+    assert not cfg.has_local_auth_server
+    # Even a bad explicit setting is ignored: this server never signs a token.
+    key = http_auth.signing_key_for(cfg, {"RUBRIK_MCP_SIGNING_KEY_FILE": str(tmp_path / "nope.pem")},
+                                    config_dir=tmp_path)
+    assert isinstance(key.curve, ec.SECP256R1)
+    assert list(tmp_path.glob("*.pem")) == []
+
+
+def test_default_scopes_are_all_three():
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA})
+    assert cfg.scopes == ["rsc.read", "rsc.write", "rsc.workflows.admin"]
+
+
+def test_group_setting_that_cannot_take_effect_is_refused():
+    base = {"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA, "RUBRIK_MCP_SCOPES": "rsc.read"}
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_WRITE_GROUPS is set.*rsc.write"):
+        http_auth.XaaConfig.from_env({**base, "RUBRIK_MCP_WRITE_GROUPS": "writers"})
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS is set"):
+        http_auth.XaaConfig.from_env({**base, "RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS": "admins"})
+    # Matching scope present: fine.
+    cfg = http_auth.XaaConfig.from_env({**base, "RUBRIK_MCP_SCOPES": "rsc.read rsc.write",
+                                        "RUBRIK_MCP_WRITE_GROUPS": "writers"})
+    assert cfg.write_groups == ["writers"]
+    # Read-only server with no group settings: fine.
+    assert http_auth.XaaConfig.from_env(base).scopes == ["rsc.read"]
+
+
+def test_unknown_scope_is_refused():
+    with pytest.raises(http_auth.AuthConfigError, match="unknown scope.*rsc.writes"):
+        http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_TRUSTED_ISSUERS": OKTA,
+                                      "RUBRIK_MCP_SCOPES": "rsc.read rsc.writes"})
+
+
 def test_client_registry_hashes_secret(tmp_path):
     reg = http_auth.ClientRegistry(tmp_path / "c.json")
     secret = reg.add("a")

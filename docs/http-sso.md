@@ -48,8 +48,8 @@ it with no extra setup.
    | `RUBRIK_MCP_OIDC_CLIENT_SECRET` | yes | Its client secret. Keep it in your secret store. |
    | `RUBRIK_MCP_OIDC_SCOPES` | no | The scopes that the server asks your identity provider for. Default `openid profile email`. For Okta, add `groups`. |
    | `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | The ID token claim that holds groups. Default `groups`. |
-   | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. On Entra ID, use group object IDs. Also add `rsc.write` to `RUBRIK_MCP_SCOPES`. |
-   | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. Also add `rsc.workflows.admin` to `RUBRIK_MCP_SCOPES`. |
+   | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. On Entra ID, use group object IDs. |
+   | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. |
    | `RUBRIK_MCP_SESSION_HOURS` | no | How long a sign-in lasts before the user must sign in again. Default 8. |
    | `RUBRIK_MCP_DCR_ENABLED` | no | `true` lets any client register itself (dynamic client registration). Default off. Keep it off unless you need it. |
 

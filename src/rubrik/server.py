@@ -2876,7 +2876,7 @@ def _configure_http(args) -> None:
               file=sys.stderr, flush=True)
     else:
         cfg = http_auth.XaaConfig.from_env()
-        key = http_auth.load_or_create_signing_key()
+        key = http_auth.signing_key_for(cfg)
         authz = http_auth.XaaAuthorizationServer(
             cfg, key, http_auth.ClientRegistry(), audit=audit_logger
         )

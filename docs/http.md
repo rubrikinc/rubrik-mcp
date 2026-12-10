@@ -121,17 +121,21 @@ You need:
    | `RUBRIK_MCP_ISSUER` | yes | The server's public HTTPS URL, for example `https://mcp.example.com`. The server accepts only tokens for this URL. |
    | `RSC_SERVICE_ACCOUNT_FILE` | yes | Path to the service account file from Part A, step 1. |
    | `RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE` | no | Path to the read-only service account file from Part A, step 2. |
-   | `RUBRIK_MCP_SCOPES` | no | The scopes that the server can grant. Default `rsc.read`. To let any user write or manage workflows, add `rsc.write` and `rsc.workflows.admin`. |
+   | `RUBRIK_MCP_SCOPES` | no | The upper limit on the scopes that the server can grant. Default: all three (`rsc.read rsc.write rsc.workflows.admin`). Your path's group settings decide which users get which scope. Set it to `rsc.read` to make the whole server read-only. |
    | `RUBRIK_MCP_CONFIG_DIR` | no | The folder for the server's files. Use persistent storage. |
    | `RUBRIK_MCP_TOKEN_TTL` | no | How long an access token is valid, in seconds (60 to 3600). Default 900. A shorter time limits the damage from a stolen token. |
    | `RUBRIK_MCP_ALLOWED_HOSTS` | no | More host names that the server accepts in the `Host` header. The server rejects other host names to block DNS rebinding attacks. |
 
-> **Important:** the server grants a scope only if it is in `RUBRIK_MCP_SCOPES`.
-> If you give a group write access and leave `RUBRIK_MCP_SCOPES` at its default,
-> no user gets `rsc.write`.
+The server checks its settings when it starts, and refuses to start if a setting
+cannot work. For example:
 
-The server refuses to start with authentication off (`--auth none`), unless it
-listens only on a loopback address such as `127.0.0.1`.
+- Authentication is off (`--auth none`), and the server does not listen only on
+  a loopback address such as `127.0.0.1`.
+- `RUBRIK_MCP_SCOPES` has a value that is not one of the three scopes.
+- A group setting gives a scope that `RUBRIK_MCP_SCOPES` does not allow, so the
+  setting can never take effect.
+
+The error message names the setting to fix.
 
 4. Continue with the guide for your path.
 
@@ -153,8 +157,8 @@ Do this part after you finish your path's guide.
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| Users in a write group cannot write | `RUBRIK_MCP_SCOPES` does not include `rsc.write`, or the gating policy blocks the tool | Add `rsc.write` to `RUBRIK_MCP_SCOPES`. Allow the tool in `mcp-policy.json`. |
-| The server refuses to start | A required setting for your path is missing, or authentication is off on a non-loopback address | Read the error message. It names the setting. |
+| Users in a write group cannot write | The gating policy blocks the tool (write tools are off by default), or the user's token does not carry the group | Allow the tool in `mcp-policy.json`. Check your path's groups claim. |
+| The server refuses to start | A setting is missing, or a setting cannot work (see Part B) | Read the error message. It names the setting. |
 | Requests fail with a host error | The proxy sends a host name that the server does not expect | Add it to `RUBRIK_MCP_ALLOWED_HOSTS`. |
 
 Each path guide has its own troubleshooting table too.

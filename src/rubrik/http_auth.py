@@ -31,8 +31,14 @@ Configuration (environment):
                               https://identity.anthropic.com/issuers/<id>.
                               RUBRIK_MCP_OKTA_ORG is accepted as an older name.
     RUBRIK_MCP_RESOURCE_URL   MCP endpoint URL. Defaults to <issuer>/mcp.
-    RUBRIK_MCP_SCOPES         Scopes this server grants, space/comma separated.
-                              Default "rsc.read".
+    RUBRIK_MCP_SCOPES         Upper limit on the scopes this server grants,
+                              space/comma separated. Default: rsc.read rsc.write
+                              rsc.workflows.admin. Groups decide who gets which.
+    RUBRIK_MCP_SIGNING_KEY_FILE
+                              EC P-256 key that signs this server's access tokens,
+                              for example a mounted secret. Never created; must not
+                              be readable by other users. If unset, the server uses
+                              (or creates) xaa-signing-key.pem in the config dir.
     RUBRIK_MCP_TOKEN_TTL      Access token lifetime in seconds. Default 900.
     RUBRIK_MCP_EXTERNAL_ISSUERS
                               Authorization servers whose access tokens /mcp
@@ -218,6 +224,20 @@ class XaaConfig:
         resource_url = (env.get("RUBRIK_MCP_RESOURCE_URL") or "").strip() or f"{issuer.rstrip('/')}/mcp"
         _check_url("RUBRIK_MCP_RESOURCE_URL", resource_url)
         scopes = _split(env.get("RUBRIK_MCP_SCOPES")) or list(DEFAULT_SCOPES)
+        unknown = [s for s in scopes if s not in DEFAULT_SCOPES]
+        if unknown:
+            raise AuthConfigError(
+                f"RUBRIK_MCP_SCOPES has unknown scope(s) {', '.join(unknown)}; "
+                f"valid scopes are {', '.join(DEFAULT_SCOPES)}")
+        write_groups = _split(env.get("RUBRIK_MCP_WRITE_GROUPS"))
+        admin_groups = _split(env.get("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS"))
+        # A group setting that can never take effect is a silent misconfiguration.
+        for groups_var, groups, scope in (("RUBRIK_MCP_WRITE_GROUPS", write_groups, SCOPE_WRITE),
+                                          ("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS", admin_groups, SCOPE_WORKFLOWS_ADMIN)):
+            if groups and scope not in scopes:
+                raise AuthConfigError(
+                    f"{groups_var} is set, but RUBRIK_MCP_SCOPES does not include {scope}, so no group "
+                    f"member can get it; add {scope} to RUBRIK_MCP_SCOPES or remove {groups_var}")
         try:
             ttl = int(env.get("RUBRIK_MCP_TOKEN_TTL") or 900)
         except ValueError:
@@ -240,8 +260,7 @@ class XaaConfig:
                    external_audience=(env.get("RUBRIK_MCP_EXTERNAL_AUDIENCE") or "").strip() or resource_url,
                    external_jwks_uri=jwks_uri,
                    external_groups_claim=(env.get("RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM") or "groups").strip(),
-                   write_groups=_split(env.get("RUBRIK_MCP_WRITE_GROUPS")),
-                   admin_groups=_split(env.get("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS")),
+                   write_groups=write_groups, admin_groups=admin_groups,
                    oidc_enabled=oidc_enabled)
 
 
@@ -249,13 +268,57 @@ class XaaConfig:
 # Local state: signing key and client registry
 # ---------------------------------------------------------------------------
 
+def _check_key_file_mode(path: Path) -> None:
+    """Refuse a key file that other users can read, or that its group can write.
+
+    Group read is allowed, because Kubernetes secret mounts commonly use 0440
+    with fsGroup so a non-root container user can read the key.
+    """
+    if os.name == "nt":
+        return
+    mode = path.stat().st_mode & 0o777
+    if mode & 0o027:
+        raise AuthConfigError(
+            f"{path} has mode {mode:04o}; other users must not read it and its group must not write it. "
+            f"Run: chmod 600 {path} (for a Kubernetes secret mount, set defaultMode to 0400 or 0440)")
+
+
+def load_signing_key(path: Path) -> ec.EllipticCurvePrivateKey:
+    """Load an existing signing key. Refuses loose file modes and non-P-256 keys."""
+    if not path.is_file():
+        raise AuthConfigError(f"signing key file {path} does not exist")
+    _check_key_file_mode(path)
+    try:
+        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    except (ValueError, TypeError) as exc:
+        raise AuthConfigError(f"{path} is not an unencrypted PEM private key ({exc})") from None
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise AuthConfigError(f"{path} is not an EC P-256 (prime256v1) private key, which ES256 needs")
+    return key
+
+
+def signing_key_for(cfg: "XaaConfig", env: dict[str, str] | None = None,
+                    config_dir: Path | None = None) -> ec.EllipticCurvePrivateKey:
+    """The key that signs this server's access tokens.
+
+    - Server issues no tokens (external tokens only): an in-memory key that is
+      never written to disk and never signs anything.
+    - RUBRIK_MCP_SIGNING_KEY_FILE set: load that file (a mounted secret); never create it.
+    - Otherwise: the config-dir key, created on first start.
+    """
+    env = os.environ if env is None else env
+    if not cfg.has_local_auth_server:
+        return ec.generate_private_key(ec.SECP256R1())
+    explicit = (env.get("RUBRIK_MCP_SIGNING_KEY_FILE") or "").strip()
+    if explicit:
+        return load_signing_key(Path(explicit).expanduser())
+    return load_or_create_signing_key(config_dir)
+
+
 def load_or_create_signing_key(config_dir: Path | None = None) -> ec.EllipticCurvePrivateKey:
     path = (config_dir or policy.rubrik_dir()) / _SIGNING_KEY_FILE
     if path.exists():
-        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
-        if not isinstance(key, ec.EllipticCurvePrivateKey):
-            raise AuthConfigError(f"{path} is not an EC private key")
-        return key
+        return load_signing_key(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = ec.generate_private_key(ec.SECP256R1())
     pem = key.private_bytes(
@@ -264,7 +327,8 @@ def load_or_create_signing_key(config_dir: Path | None = None) -> ec.EllipticCur
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(pem)
-    print(f"[rubrik] created XAA signing key {path}", file=sys.stderr, flush=True)
+    print(f"[rubrik] created token signing key {path}. To run more than one replica, store this key "
+          "as a secret and set RUBRIK_MCP_SIGNING_KEY_FILE on every replica.", file=sys.stderr, flush=True)
     return key
 
 
