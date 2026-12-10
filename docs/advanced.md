@@ -128,7 +128,11 @@ This is the template seeded on first run — every write tool is listed so you c
     "rsc_onboard_host": true
   },
   "queries": { "allow_by_default": true, "allowed": [], "denied": [] },
-  "cross_mcp_egress": { "allowed": [] }
+  "cross_mcp_egress": { "allowed": [] },
+  "assign_sla": {
+    "allow_retroactive_retention": false,
+    "allow_do_not_protect": false
+  }
 }
 ```
 
@@ -143,6 +147,30 @@ Note that the per-tool entries are `true` while `writes_enabled` is `false`: the
 | `queries.denied` | Read operation names to block, e.g. `"o365Teams"`. |
 | `queries.allow_by_default` / `allowed` | Set `false` + list `allowed` for strict allowlist mode. |
 | `cross_mcp_egress.allowed` | Allowlist of non-Rubrik MCP destinations a workflow may send data to. Empty = none. |
+| `assign_sla.allow_retroactive_retention` | Lets `rsc_assign_sla` apply the new SLA Domain's retention to **existing** snapshots. A shorter SLA then expires older snapshots earlier. **Default `false`.** |
+| `assign_sla.allow_do_not_protect` | Lets `rsc_assign_sla` use `doNotProtect`, which stops new backups for the selected workloads. Existing snapshots are kept. **Default `false`.** |
+
+The `assign_sla` switches apply only when `rsc_assign_sla` itself is enabled. With both off, the tool still assigns or changes SLA Domains, and the only accepted existing-snapshots choice is `false` (existing snapshots keep their current retention). A blocked call returns an error that tells the agent not to retry. Unknown keys under `assign_sla` make the server refuse to start, so a misspelled switch never silently stays off.
+
+`rsc_assign_sla` has no default for whether a new SLA Domain's retention applies to existing snapshots: for assign and unassign, the agent must pass `true` or `false` after asking the user, and the tool always sends that choice to RSC.
+
+**Existing policy files.** The server does not rewrite a policy file that already exists, so a file created by an earlier version has no `assign_sla` block. Both switches are then off. To allow one or both modes:
+
+1. Stop the server.
+2. Open `mcp-policy.json` in your config directory (`~/.config/rubrik-mcp/` by default, or `$RUBRIK_MCP_CONFIG_DIR`).
+3. Add an `assign_sla` block at the top level, next to `write_tools`, with only the switches you want to turn on:
+
+   ```json
+   "assign_sla": {
+     "allow_retroactive_retention": true,
+     "allow_do_not_protect": false
+   }
+   ```
+
+4. Make sure that `writes_enabled` is `true` and that `rsc_assign_sla` is not turned off in `write_tools`. The switches have no effect otherwise.
+5. Start the server. The `[rubrik] gating policy:` line on stderr lists the allowed modes, for example `assign_sla_allowed=retroactive_retention`.
+
+> **Warning:** `allow_retroactive_retention` lets an agent expire existing snapshots earlier when it moves workloads to an SLA Domain with shorter retention. Turn it on only if the people who use this server must make that choice through an agent. The RSC web UI can always do it.
 
 Precedence for reads: `denied` > `allowed` > `allow_by_default`. Cross-MCP egress is allowlist-only (no default-allow).
 

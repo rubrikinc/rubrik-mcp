@@ -358,22 +358,34 @@ def test_assign_sla_requires_sla_id_for_protect():
             server.rsc_assign_sla(object_ids=["fid-1"])          # default assign_type=protectWithSlaId
 
 
-def _assign_sla_payload(**kwargs):
+def _assign_sla_payload(policy_data=None, **kwargs):
     """Call rsc_assign_sla with a mocked client; return the GraphQL input sent."""
+    from rubrik import policy as pol_mod
+    data = pol_mod.default_data()
+    for k, v in (policy_data or {}).items():
+        data["assign_sla"][k] = v
     inst = MagicMock()
     inst.execute.return_value = {"data": {"assignSla": {"success": True}}}
-    with patch.object(server, "RSCClient", return_value=inst):
+    with patch.object(server, "RSCClient", return_value=inst), \
+         patch.object(server, "_get_policy", return_value=pol_mod.Policy(data)):
         server.rsc_assign_sla(object_ids=["fid-1"], **kwargs)
     return inst.execute.call_args[1]["variables"]["input"]
 
 
-def test_assign_sla_requires_an_explicit_existing_snapshots_choice():
-    # No default: the agent must ask the user. Nothing is sent to RSC.
+@pytest.mark.parametrize("retro_allowed,hint", [(True, "Ask the user"), (False, "only accepted value is false")])
+def test_assign_sla_requires_an_explicit_existing_snapshots_choice(retro_allowed, hint):
+    # No default: the agent must ask the user (or, when the policy allows only
+    # false, tell them). Nothing is sent to RSC.
+    from rubrik import policy as pol_mod
+    data = pol_mod.default_data()
+    data["assign_sla"]["allow_retroactive_retention"] = retro_allowed
     for kwargs in ({"sla_id": "sla-1"}, {"assign_type": "noAssignment"}):
         inst = MagicMock()
-        with patch.object(server, "RSCClient", return_value=inst):
-            with pytest.raises(ValueError, match="should_apply_to_existing_snapshots is required"):
+        with patch.object(server, "RSCClient", return_value=inst), \
+             patch.object(server, "_get_policy", return_value=pol_mod.Policy(data)):
+            with pytest.raises(ValueError, match="should_apply_to_existing_snapshots is required") as exc:
                 server.rsc_assign_sla(object_ids=["fid-1"], **kwargs)
+        assert hint in str(exc.value)
         inst.execute.assert_not_called()
 
 
@@ -381,21 +393,44 @@ def test_assign_sla_requires_an_explicit_existing_snapshots_choice():
 def test_assign_sla_sends_the_choice_explicitly(choice):
     # RSC's default for an omitted flag differs by workload type, so the
     # choice is always sent, false as well as true.
-    payload = _assign_sla_payload(sla_id="sla-1", should_apply_to_existing_snapshots=choice)
+    allow = {"allow_retroactive_retention": True}
+    payload = _assign_sla_payload(allow, sla_id="sla-1", should_apply_to_existing_snapshots=choice)
     assert payload["shouldApplyToExistingSnapshots"] is choice
-    payload = _assign_sla_payload(assign_type="noAssignment", should_apply_to_existing_snapshots=choice)
+    payload = _assign_sla_payload(allow, assign_type="noAssignment", should_apply_to_existing_snapshots=choice)
     assert payload["shouldApplyToExistingSnapshots"] is choice
 
 
-def test_assign_sla_do_not_protect_omits_flag():
+def test_assign_sla_false_works_with_default_policy():
+    payload = _assign_sla_payload(sla_id="sla-1", should_apply_to_existing_snapshots=False)
+    assert payload["shouldApplyToExistingSnapshots"] is False
+
+
+def test_assign_sla_retroactive_retention_blocked_by_default():
+    with pytest.raises(server.PolicyDenied, match="allow_retroactive_retention"):
+        _assign_sla_payload(sla_id="sla-1", should_apply_to_existing_snapshots=True)
+
+
+def test_assign_sla_do_not_protect_blocked_by_default():
+    with pytest.raises(server.PolicyDenied, match="allow_do_not_protect"):
+        _assign_sla_payload(assign_type="doNotProtect")
+
+
+def test_assign_sla_do_not_protect_when_allowed_omits_flag():
     # RSC rejects shouldApplyToExistingSnapshots with doNotProtect.
-    payload = _assign_sla_payload(assign_type="doNotProtect")
+    payload = _assign_sla_payload({"allow_do_not_protect": True}, assign_type="doNotProtect")
+    assert payload["slaDomainAssignType"] == "doNotProtect"
     assert "shouldApplyToExistingSnapshots" not in payload
 
 
 def test_assign_sla_do_not_protect_with_retroactive_is_invalid():
     with pytest.raises(ValueError, match="cannot be used with assign_type='doNotProtect'"):
-        _assign_sla_payload(assign_type="doNotProtect", should_apply_to_existing_snapshots=True)
+        _assign_sla_payload({"allow_do_not_protect": True, "allow_retroactive_retention": True},
+                            assign_type="doNotProtect", should_apply_to_existing_snapshots=True)
+
+
+def test_assign_sla_policy_block_is_audited_as_denied():
+    # PolicyDenied maps to status "denied" in the audit wrapper.
+    assert issubclass(server.PolicyDenied, PermissionError)
 
 # ── 10. rsc_get_workloads filter validation ───────────────────────────────────
 

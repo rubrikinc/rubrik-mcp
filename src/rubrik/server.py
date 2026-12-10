@@ -133,6 +133,10 @@ def _attach_admin_pat_warning(result: Any) -> Any:
     }
 
 
+class PolicyDenied(PermissionError):
+    """Raised when the operator's gating policy turns off a mode of a tool."""
+
+
 def audit_tool(func):
     """Decorator that records per-invocation timing and status to the audit log."""
     def _emit(name: str, status: str, start: float) -> None:
@@ -151,8 +155,8 @@ def audit_tool(func):
             status = "ok"
             try:
                 return _attach_admin_pat_warning(await func(*args, **kwargs))
-            except Exception:
-                status = "error"
+            except Exception as exc:
+                status = "denied" if isinstance(exc, PolicyDenied) else "error"
                 raise
             finally:
                 _emit(func.__name__, status, start)
@@ -164,8 +168,8 @@ def audit_tool(func):
             status = "ok"
             try:
                 return _attach_admin_pat_warning(func(*args, **kwargs))
-            except Exception:
-                status = "error"
+            except Exception as exc:
+                status = "denied" if isinstance(exc, PolicyDenied) else "error"
                 raise
             finally:
                 _emit(func.__name__, status, start)
@@ -1627,7 +1631,9 @@ def rsc_assign_sla(
         assign_type: One of:
             * protectWithSlaId (default) - assign the SLA Domain at sla_id
             * doNotProtect - explicitly exclude the workloads from protection
-              (stops new backups; existing snapshots are kept)
+              (stops new backups; existing snapshots are kept). Blocked by
+              the server's policy unless an operator turned on
+              assign_sla.allow_do_not_protect.
             * noAssignment - unassign any current SLA, leave unprotected
         applicable_workload_type: For objects that span multiple workload
             hierarchies (e.g. an AWS account holds both EC2 and RDS), the
@@ -1639,12 +1645,31 @@ def rsc_assign_sla(
             retention expires older snapshots earlier, a longer one keeps them
             longer. False leaves existing snapshots on their current retention.
             (The RSC web UI shows this as a toggle that starts at True.)
+            True is blocked by the server's policy unless an operator turned
+            on assign_sla.allow_retroactive_retention.
             Omit it for doNotProtect, which keeps existing snapshots.
         user_note: Optional free-form note recorded in the SLA audit trail.
 
     Returns:
         SlaAssignResult ({success: bool}).
     """
+    pol = _get_policy()
+    blocked = []
+    if should_apply_to_existing_snapshots and not pol.assign_sla_allows("allow_retroactive_retention"):
+        blocked.append(("applying the SLA's retention to existing snapshots",
+                        "assign_sla.allow_retroactive_retention"))
+    if assign_type == "doNotProtect" and not pol.assign_sla_allows("allow_do_not_protect"):
+        blocked.append(("doNotProtect (stopping new backups)", "assign_sla.allow_do_not_protect"))
+    if blocked:
+        what = " and ".join(b[0] for b in blocked)
+        keys = " and ".join(b[1] for b in blocked)
+        raise PolicyDenied(
+            f"{what} is turned off by the MCP gating policy on this server ({policy.policy_path()}). "
+            f"Do not retry. Tell the user that an operator can allow it by setting {keys} to true "
+            "in that file. Do not offer to edit the policy file, and do not modify it yourself. "
+            "Assigning an SLA without these options is still allowed."
+        )
+
     if assign_type == "protectWithSlaId" and not sla_id:
         raise ValueError(
             "sla_id is required when assign_type='protectWithSlaId'. "
@@ -1660,6 +1685,13 @@ def rsc_assign_sla(
     elif should_apply_to_existing_snapshots is None:
         # No default on purpose: the choice changes existing snapshots in either
         # direction, and RSC's own default differs by workload type.
+        if not pol.assign_sla_allows("allow_retroactive_retention"):
+            raise ValueError(
+                "should_apply_to_existing_snapshots is required. This server's MCP policy does not "
+                "allow applying an SLA Domain's retention to existing snapshots, so the only "
+                "accepted value is false: existing snapshots keep their current retention. Tell "
+                "the user this, then call again with false if they still want the change."
+            )
         raise ValueError(
             "should_apply_to_existing_snapshots is required. Ask the user whether the new SLA "
             "Domain's retention should also apply to the workloads' existing snapshots: yes means "

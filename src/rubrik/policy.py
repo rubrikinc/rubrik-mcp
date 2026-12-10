@@ -112,7 +112,9 @@ _SEED_COMMENT = (
     "'writes_enabled' to true to register write tools, and use 'write_tools' to "
     "enable them individually. Precedence for queries: "
     "denied > allowed > allow_by_default. cross_mcp_egress is allowlist-only "
-    "(a destination resolves only if named in 'allowed'). Delete this file to "
+    "(a destination resolves only if named in 'allowed'). 'assign_sla' turns on "
+    "the risky modes of rsc_assign_sla (retroactive retention on existing "
+    "snapshots, doNotProtect); both are off by default. Delete this file to "
     "regenerate defaults."
 )
 
@@ -130,7 +132,17 @@ _DEFAULT_POLICY: dict[str, Any] = {
     "cross_mcp_egress": {
         "allowed": [],
     },
+    # Risky modes of rsc_assign_sla, off even when the tool is enabled.
+    #   allow_retroactive_retention: apply the new SLA's retention to existing
+    #     snapshots; a shorter SLA then expires older snapshots earlier.
+    #   allow_do_not_protect: stop new backups for the selected workloads.
+    "assign_sla": {
+        "allow_retroactive_retention": False,
+        "allow_do_not_protect": False,
+    },
 }
+
+ASSIGN_SLA_OPTIONS = ("allow_retroactive_retention", "allow_do_not_protect")
 
 
 class PolicyError(Exception):
@@ -168,6 +180,12 @@ class Policy:
             self.write_tool_enabled(n) for n in WRITE_TOOL_NAMES
         )
 
+    def assign_sla_allows(self, option: str) -> bool:
+        """True if the operator turned on a risky rsc_assign_sla mode."""
+        if option not in ASSIGN_SLA_OPTIONS:
+            raise KeyError(option)
+        return bool(self._data["assign_sla"][option])
+
     # --- reads ----------------------------------------------------------------
     def query_allowed(self, name: str) -> bool:
         q = self._data["queries"]
@@ -196,6 +214,9 @@ class Policy:
                 f" (+{len(q['denied'])} denied)"
             ),
             f"cross_mcp_egress_allowed={allowed_egress or 'none'}",
+            "assign_sla_allowed=" + (",".join(
+                o.removeprefix("allow_") for o in ASSIGN_SLA_OPTIONS if self.assign_sla_allows(o)
+            ) or "none"),
         ])
 
 
@@ -237,6 +258,18 @@ def _validate(data: dict[str, Any]) -> None:
     allowed = ce.get("allowed")
     if not isinstance(allowed, list) or not all(isinstance(x, str) for x in allowed):
         raise PolicyError("'cross_mcp_egress.allowed' must be a list of strings")
+
+    sla = data.get("assign_sla")
+    if not isinstance(sla, dict):
+        raise PolicyError("'assign_sla' must be an object")
+    unknown = sorted(set(sla) - set(ASSIGN_SLA_OPTIONS))
+    if unknown:
+        # Fail closed on a typo: a misspelled switch must not silently stay off
+        # while the operator believes it is on (or the reverse).
+        raise PolicyError(
+            f"'assign_sla' has unknown key(s) {unknown}; valid keys are {list(ASSIGN_SLA_OPTIONS)}")
+    if not all(isinstance(v, bool) for v in sla.values()):
+        raise PolicyError("'assign_sla' values must be booleans")
 
 
 def _seed(path: Path) -> None:

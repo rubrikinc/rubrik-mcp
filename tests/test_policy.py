@@ -641,6 +641,29 @@ def test_rsc_save_workflow_is_marked_destructive():
     assert tool.annotations.destructiveHint is True
 
 
+def test_assign_sla_risky_modes_are_off_by_default():
+    p = policy.Policy(policy.default_data())
+    assert p.assign_sla_allows("allow_retroactive_retention") is False
+    assert p.assign_sla_allows("allow_do_not_protect") is False
+    assert "assign_sla_allowed=none" in p.summary()
+
+
+def test_assign_sla_switches_merge_and_validate(tmp_path):
+    path = tmp_path / "mcp-policy.json"
+    path.write_text(json.dumps({"assign_sla": {"allow_do_not_protect": True}}))
+    p = policy.load(path)
+    assert p.assign_sla_allows("allow_do_not_protect") is True
+    assert p.assign_sla_allows("allow_retroactive_retention") is False   # merged default
+    assert "assign_sla_allowed=do_not_protect" in p.summary()
+
+    path.write_text(json.dumps({"assign_sla": {"allow_retroactive_retenton": True}}))  # typo
+    with pytest.raises(policy.PolicyError, match="unknown key"):
+        policy.load(path)
+    path.write_text(json.dumps({"assign_sla": {"allow_do_not_protect": "yes"}}))
+    with pytest.raises(policy.PolicyError, match="booleans"):
+        policy.load(path)
+
+
 def test_write_tool_annotations():
     ann = server._WRITE_TOOL_ANNOTATIONS
     assert set(ann) == set(server.policy.WRITE_TOOL_NAMES)
