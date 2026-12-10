@@ -1,176 +1,169 @@
-# HTTP transport and Okta Cross App Access
+# Run Rubrik MCP as a shared server (HTTP transport)
 
-By default the server runs over stdio, launched by the MCP client on the same
-machine. Use the streamable HTTP transport to run it as a network service.
+> **Preview.** HTTP transport is a public preview. It is on the
+> `feat/http-transport-okta-xaa` branch and is not in the PyPI release yet.
 
-```bash
-rubrik-mcp --transport http --host 0.0.0.0 --port 8000
-```
+By default, Rubrik MCP runs on one computer. The AI client starts it as a local
+process and talks to it over stdio. In HTTP mode, you run one Rubrik MCP server
+for your team. AI clients, agents and MCP gateways connect to it over the
+network, and each user signs in with your identity provider.
 
-The MCP endpoint is `/mcp`. The server is stateless, so you can run more than
-one replica behind a load balancer. Put a TLS-terminating proxy in front of it;
-the server itself speaks plain HTTP.
+## Choose your path
 
-| Flag | Environment variable | Default |
-|------|----------------------|---------|
-| `--transport` | `RUBRIK_MCP_TRANSPORT` | `stdio` |
-| `--host` | `RUBRIK_MCP_HOST` | `127.0.0.1` |
-| `--port` | `RUBRIK_MCP_PORT` | `8000` |
-| `--auth` | `RUBRIK_MCP_AUTH` | `xaa` |
+There are three ways to sign users in. **Most teams need only one.** Answer
+these questions in order, and follow the first guide that fits:
 
-## Authentication: Okta Cross App Access
+1. **Does an MCP gateway or your own token service already sign users in and
+   issue access tokens?**
+   Yes: follow [Tokens from a gateway or token service](http-external-tokens.md).
+2. **Do you use Okta, and do your AI agents support Okta Cross App Access
+   (XAA)?**
+   Yes: follow [Okta Cross App Access](http-okta-xaa.md).
+3. **All other cases** (Okta, Entra ID or another OIDC provider, with AI clients
+   such as Claude):
+   follow [SSO sign-in](http-sso.md). This is the simplest path and the right
+   choice for most teams.
 
-In HTTP mode the server uses Okta Cross App Access (XAA). The server is its own
-OAuth authorization server as well as the MCP resource server. Okta does not
-issue the access token for this server; Okta vouches for the user, and the
-server issues the token.
+Each guide is complete. It tells you which parts of this page to do first, and
+it lists only the settings for that path. You can add a second path later. The
+server can use more than one at the same time.
 
-1. The user signs in to the AI client (the requesting app) with Okta.
-2. The AI client exchanges its Okta refresh token at the Okta org authorization
-   server for an Identity Assertion JWT Authorization Grant (ID-JAG). The
-   ID-JAG's audience is this server's issuer URL. Okta checks that an admin has
-   allowed this AI agent to connect to this server.
-3. The AI client posts the ID-JAG to this server's `/token` endpoint with the
-   `jwt-bearer` grant, authenticating with a client ID and secret that this
-   server issued to it.
-4. The server checks the ID-JAG against Okta's signing keys (issuer, `typ`,
-   signature, audience, expiry, client ID) and returns a short-lived access
-   token that it signs itself. It never issues a refresh token; when the access
-   token expires the client gets a new ID-JAG.
-5. The AI client calls `/mcp` with that access token.
+| Path | Who signs users in | Who issues the access token | Signing key needed |
+|------|--------------------|-----------------------------|--------------------|
+| [SSO sign-in](http-sso.md) | Your identity provider, on a page that the server shows | The MCP server | Yes |
+| [Okta XAA](http-okta-xaa.md) | Okta, in the AI client | The MCP server, after Okta vouches for the user | Yes |
+| [Gateway or token service](http-external-tokens.md) | Your gateway or token service | Your gateway or token service | No |
 
-Okta never connects to the server. The server needs outbound access to Okta to
-fetch signing keys, and the AI client needs to reach `/token` and `/mcp`. If
-every AI client runs inside your network, the server can use a private hostname.
+## How it works
 
-| Variable | Required | Meaning |
-|----------|----------|---------|
-| `RUBRIK_MCP_ISSUER` | yes | This server's issuer URL, e.g. `https://mcp.acme.com`. Must match the **Issuer URL** on the resource app in Okta exactly, including any trailing slash. Okta does not let you change it without resetting the connection. |
-| `RUBRIK_MCP_TRUSTED_ISSUERS` | yes | The identity providers whose identity assertions (ID-JAGs) the server accepts, space- or comma-separated, each exactly as it appears in the assertion's `iss` claim. For Okta, this is your org URL, e.g. `https://acme.okta.com`, not a custom authorization server. `RUBRIK_MCP_OKTA_ORG` still works as an older name. |
-| `RUBRIK_MCP_RESOURCE_URL` | no | The MCP endpoint URL. Defaults to `<issuer>/mcp`. |
-| `RUBRIK_MCP_SCOPES` | no | Scopes the server grants. Default `rsc.read`. |
-| `RUBRIK_MCP_TOKEN_TTL` | no | Access token lifetime in seconds, 60 to 3600. Default 900. |
-| `RUBRIK_MCP_ALLOWED_HOSTS` | no | Extra `Host` header values to accept, comma-separated. |
+Every path answers the same three questions:
 
-`--auth none` turns authentication off. The server refuses this unless it is
-bound to a loopback address.
+| Question | Who answers it |
+|----------|----------------|
+| Who is this user? | Your identity provider. The MCP server never sees a password. |
+| What can this user do on this server? | The MCP server, with scopes and the gating policy (`mcp-policy.json`). |
+| What can the server do in RSC? | The RSC role of the server's service account. This is the upper limit. |
 
-### Endpoints
+The paths differ only in how the answer to the first question gets to the
+server safely.
 
-| Path | Purpose |
-|------|---------|
-| `/mcp` | MCP endpoint. Requires `Authorization: Bearer <access token>`. |
-| `/token` | Redeems an ID-JAG for an access token. |
-| `/.well-known/oauth-authorization-server` | Authorization server metadata, including the `id-jag` grant profile. |
-| `/.well-known/oauth-protected-resource/mcp` | Protected Resource Metadata (RFC 9728). |
+### Scopes
 
-### Server state
+A scope is a permission that the server gives to a user. The server has three:
 
-These files live in the config directory (`RUBRIK_MCP_CONFIG_DIR`), mode `0600`:
+| Scope | What it allows |
+|-------|----------------|
+| `rsc.read` | Read tools and read-only API queries. Every signed-in user gets it. |
+| `rsc.write` | The write tools, if the gating policy also allows them. Write tools are off by default. |
+| `rsc.workflows.admin` | Save and delete saved workflows. All users of the server share these workflows. |
 
-- `xaa-signing-key.pem` signs access tokens. The server creates it on first
-  start. If you run more than one replica, give them all the same key.
-- `xaa-clients.json` lists the AI agents allowed to redeem ID-JAGs, with hashed
-  secrets.
+`rsc.write` and `rsc.workflows.admin` include `rsc.read`.
 
-Register an AI agent with:
+> **Important:** scopes can only make access smaller. No scope can give a user
+> more than the service account's RSC role allows.
 
-```bash
-rubrik-mcp-xaa add-client <client_id>
-```
+## Before you start
 
-The command prints the client secret once. Enter the client ID in Okta as the
-AI agent's client ID in the resource connection, and give both values to the AI
-client.
+You need:
 
-### Okta setup
+1. An RSC account and permission to create service accounts.
+2. Admin access to your identity provider (or your gateway).
+3. A host or container platform that can run the server, with a TLS proxy,
+   load balancer or MCP gateway in front of it.
+4. A permanent HTTPS host name for the server, for example
+   `https://mcp.example.com`.
 
-1. **Resource app** (OIDC web app representing this server). On the Machine
-   Assignments tab, edit the **Cross-app access (XAA)** card, enable it, and set
-   **Issuer URL** to `RUBRIK_MCP_ISSUER`.
-2. **Requesting app** (OIDC web app representing the AI client) with the
-   Authorization Code and Refresh Token grants.
-3. **AI agent** linked to the requesting app, with a resource connection to the
-   resource app. The client ID in the resource connection is the one from
-   `rubrik-mcp-xaa add-client`. Activate the agent.
-4. Assign your users to both apps.
+> **Warning:** choose the host name with care. It becomes the server's issuer
+> URL. Okta does not let you change the issuer URL without a reset of the
+> connection.
 
-`examples/xaa_requesting_app.py` runs the whole flow from a laptop against a
-local server.
+## Part A: Prepare RSC (all paths)
 
-## SSO sign-in and MCP OAuth
+1. In RSC, create a service account. Give it the least-privilege role that your
+   users need. Download its JSON credentials file.
 
-The server can also act as an OIDC application of your identity provider (Okta,
-Entra ID, or another OIDC provider). This gives users a sign-in and landing page
-(the SSO part an identity provider's app catalog expects), and it lets AI clients
-connect with the standard MCP OAuth authorization code flow. Use it for identity
-providers that do not issue ID-JAGs (for example Entra ID today) and for AI
-clients that do not support Cross App Access.
+   *This does:* gives the server its RSC identity. *Why:* RSC does not accept
+   user identities from the MCP server. Every user of this server acts with
+   this account's RSC permissions.
 
-| Variable | Required | Meaning |
-|----------|----------|---------|
-| `RUBRIK_MCP_OIDC_ISSUER` | to enable | Issuer of your identity provider, e.g. `https://acme.okta.com` or `https://login.microsoftonline.com/<tenant>/v2.0` |
-| `RUBRIK_MCP_OIDC_CLIENT_ID` | yes | Client ID of the app for this server in your identity provider |
-| `RUBRIK_MCP_OIDC_CLIENT_SECRET` | yes | Its client secret |
-| `RUBRIK_MCP_OIDC_SCOPES` | no | Scopes to request. Default `openid profile email`. For Okta, add `groups` to receive group names. |
-| `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | ID token claim that holds groups. Default `groups`. |
-| `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write` |
-| `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin` |
-| `RUBRIK_MCP_SESSION_HOURS` | no | How long a sign-in lasts before the user must sign in again. Default 8. |
-| `RUBRIK_MCP_DCR_ENABLED` | no | `true` to allow dynamic client registration. Default off. |
+2. Optional: create a second service account with a read-only role. Download
+   its file too.
 
-In your identity provider, set the app's sign-in redirect URI to
-`<issuer>/callback` and its initiate login URI to `<issuer>/login`. Decide who
-can sign in by assigning users or groups to the app. Every user who can sign in
-gets `rsc.read`; the group settings above add `rsc.write` and
-`rsc.workflows.admin`. Entra ID sends group object IDs, not names, so list the IDs.
+   *This does:* the server uses this account for every user who does not have
+   `rsc.write`. *Why:* RSC itself then refuses writes from those users, even if
+   a setting at the MCP server is wrong.
 
-AI clients identify themselves in one of three ways:
+> **Tip:** to keep groups of users apart (for example by region), run one
+> server for each group. Give each server its own service account, with an RSC
+> role that sees only that group's data.
 
-- A Client ID Metadata Document (the client ID is an https URL), as Claude does.
-  No setup.
-- A client you register: `rubrik-mcp-xaa add-client <id> --redirect-uri <url>`
-  (add `--public` for a client without a secret). Enter the client ID, and the
-  secret if there is one, in the AI client.
-- Dynamic client registration, when `RUBRIK_MCP_DCR_ENABLED` is `true`.
+## Part B: Deploy the server (all paths)
 
-Users approve each new CIMD or dynamically registered client on a consent screen.
-Clients you register skip it. Access tokens last up to `RUBRIK_MCP_TOKEN_TTL`;
-refresh tokens rotate on each use and stop working when the sign-in expires.
-Sign-in sessions, codes, and refresh tokens are held in memory, so they are lost
-on restart and are not shared between replicas.
+1. Start the server in HTTP mode:
 
-## Access tokens from an external authorization server
+   ```bash
+   rubrik-mcp --transport http --host 0.0.0.0 --port 8000
+   ```
 
-The server can also accept access tokens that another authorization server
-issued: an enterprise identity provider, the token service of an API gateway,
-or a company's internal JWT service. The MCP specification allows the
-authorization server to be separate from the MCP server, with one condition:
-the token must name this MCP server as its audience. The server refuses tokens
-issued for anything else.
+   *This does:* starts the MCP endpoint at `/mcp`. *Why:* the default (stdio)
+   works only on one computer.
 
-| Variable | Required | Meaning |
-|----------|----------|---------|
-| `RUBRIK_MCP_EXTERNAL_ISSUERS` | to enable | Issuers whose access tokens `/mcp` accepts, space- or comma-separated, exactly as in the token's `iss` claim |
-| `RUBRIK_MCP_EXTERNAL_AUDIENCE` | no | The audience the tokens must carry. Default: `RUBRIK_MCP_RESOURCE_URL`. For Entra ID this is usually the app ID URI, such as `api://rubrik-mcp`. |
-| `RUBRIK_MCP_EXTERNAL_JWKS_URI` | no | Key set URL, for a single issuer that publishes no discovery document |
-| `RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM` | no | Claim that holds groups. Default `groups`. |
+2. Put a TLS proxy, load balancer or MCP gateway in front of the server, and
+   send `https://mcp.example.com` to port 8000.
 
-The server finds each issuer's signing keys through its discovery document
-(OpenID Connect discovery, then RFC 8414), unless `RUBRIK_MCP_EXTERNAL_JWKS_URI`
-is set. Every valid token gets `rsc.read`. `RUBRIK_MCP_WRITE_GROUPS` and
-`RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` add scopes by group, and `rsc.*` values in
-the token's `scope` or `scp` claim are honored as well. `rsc.write` and
-`rsc.workflows.admin` both include `rsc.read`.
+   *This does:* gives clients an HTTPS connection. *Why:* the server speaks
+   plain HTTP. It must not be reachable without TLS.
 
-If the server issues no tokens itself (no XAA trusted issuers and no OIDC
-sign-in), its Protected Resource Metadata names the first external issuer as
-the authorization server, and `/token` is not served.
+3. Set these environment variables:
 
-## What the token does not change
+   | Variable | Required | What it does |
+   |----------|----------|--------------|
+   | `RUBRIK_MCP_ISSUER` | yes | The server's public HTTPS URL, for example `https://mcp.example.com`. The server accepts only tokens for this URL. |
+   | `RSC_SERVICE_ACCOUNT_FILE` | yes | Path to the service account file from Part A, step 1. |
+   | `RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE` | no | Path to the read-only service account file from Part A, step 2. |
+   | `RUBRIK_MCP_SCOPES` | no | The scopes that the server can grant. Default `rsc.read`. To let any user write or manage workflows, add `rsc.write` and `rsc.workflows.admin`. |
+   | `RUBRIK_MCP_CONFIG_DIR` | no | The folder for the server's files. Use persistent storage. |
+   | `RUBRIK_MCP_TOKEN_TTL` | no | How long an access token is valid, in seconds (60 to 3600). Default 900. A shorter time limits the damage from a stolen token. |
+   | `RUBRIK_MCP_ALLOWED_HOSTS` | no | More host names that the server accepts in the `Host` header. The server rejects other host names to block DNS rebinding attacks. |
 
-Okta decides who may reach the MCP server. RSC API calls still use the server's
-configured RSC credential (`RSC_SERVICE_ACCOUNT_FILE` and so on), so every
-authenticated user acts with that service account's RSC permissions. Give it a
-least-privilege role. The gating policy (`mcp-policy.json`) and saved workflows
-are shared by every user of one server instance.
+> **Important:** the server grants a scope only if it is in `RUBRIK_MCP_SCOPES`.
+> If you give a group write access and leave `RUBRIK_MCP_SCOPES` at its default,
+> no user gets `rsc.write`.
+
+The server refuses to start with authentication off (`--auth none`), unless it
+listens only on a loopback address such as `127.0.0.1`.
+
+4. Continue with the guide for your path.
+
+## Part C: Connect an AI client and check the setup (all paths)
+
+Do this part after you finish your path's guide.
+
+1. In the AI client or gateway, add the MCP server URL
+   `https://mcp.example.com/mcp`.
+2. Sign in when the client asks.
+3. As a user with only `rsc.read`, ask a question about your backups. Make sure
+   that you get an answer.
+4. As the same user, ask the agent to take a snapshot. Make sure that the server
+   refuses it.
+5. Open `mcp-audit.log` in the config folder. Make sure that each call shows the
+   correct user, client and result.
+
+## Common problems (all paths)
+
+| Problem | Cause | Fix |
+|---------|-------|-----|
+| Users in a write group cannot write | `RUBRIK_MCP_SCOPES` does not include `rsc.write`, or the gating policy blocks the tool | Add `rsc.write` to `RUBRIK_MCP_SCOPES`. Allow the tool in `mcp-policy.json`. |
+| The server refuses to start | A required setting for your path is missing, or authentication is off on a non-loopback address | Read the error message. It names the setting. |
+| Requests fail with a host error | The proxy sends a host name that the server does not expect | Add it to `RUBRIK_MCP_ALLOWED_HOSTS`. |
+
+Each path guide has its own troubleshooting table too.
+
+## Limits in this preview
+
+1. Every user acts with the server's RSC service account. RSC audit logs show the
+   service account. The MCP audit log shows the user.
+2. Quorum Authorization in RSC does not cover service account actions.
+3. The gating policy and saved workflows are shared by all users of one server.
+4. SSO sign-in state is in memory and is not shared between replicas.
+5. Testing so far is with Okta. Entra ID testing is not complete.
