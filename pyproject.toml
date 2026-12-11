@@ -98,4 +98,5 @@ rubrik-mcp-xaa = "rubrik.http_auth:admin_main"
 markers = [
     "integration: live-RSC tests; require RSC_SERVICE_ACCOUNT_FILE (self-skip otherwise)",
     "write: mutating live-RSC tests; require a write SA + RSC_ALLOW_WRITE_TESTS=1 (self-skip otherwise)",
+    "uses_rsc_credentials: HTTP setup test that sets RSC credential sources itself",
 ]

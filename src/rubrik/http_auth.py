@@ -38,7 +38,9 @@ Configuration (environment):
                               EC P-256 key that signs this server's access tokens,
                               for example a mounted secret. Never created; must not
                               be readable by other users. If unset, the server uses
-                              (or creates) xaa-signing-key.pem in the config dir.
+                              (or creates) xaa-signing-key.pem in the config dir,
+                              but only on a loopback bind address; any other
+                              address needs this setting.
     RUBRIK_MCP_TOKEN_TTL      Access token lifetime in seconds. Default 900.
     RUBRIK_MCP_EXTERNAL_ISSUERS
                               Authorization servers whose access tokens /mcp
@@ -53,6 +55,9 @@ Configuration (environment):
                               publishes no discovery document.
     RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM
                               Token claim that holds groups. Default "groups".
+    RUBRIK_MCP_READ_GROUPS    If set, only members of these groups (or of the
+                              write or admin groups) get any scope. Unset: every
+                              user the identity provider lets sign in gets rsc.read.
     RUBRIK_MCP_WRITE_GROUPS / RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS
                               Groups that add rsc.write / rsc.workflows.admin.
     RUBRIK_MCP_PUBLIC_CLIENTS Client IDs allowed with no secret (public clients),
@@ -70,6 +75,8 @@ State in the config dir (``$RUBRIK_MCP_CONFIG_DIR``):
 from __future__ import annotations
 
 import base64
+import contextvars
+import getpass
 import hashlib
 import hmac
 import json
@@ -93,6 +100,27 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from rubrik import policy
+
+# Address of the client of the current HTTP request, for audit entries. Set by
+# the auth endpoints. Behind a proxy, uvicorn takes it from X-Forwarded-For
+# only when the proxy is in FORWARDED_ALLOW_IPS.
+_client_ip: "contextvars.ContextVar[str | None]" = contextvars.ContextVar("rubrik_client_ip", default=None)
+
+
+def remember_client_ip(request: Request) -> None:
+    _client_ip.set(request.client.host if request.client else None)
+
+
+def audit_event(audit: logging.Logger | None, event: str, **fields: Any) -> None:
+    """Write one auth audit entry (JSON line) with a timestamp and the client address."""
+    if audit is None:
+        return
+    entry: dict[str, Any] = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": event}
+    ip = _client_ip.get()
+    if ip:
+        entry["client_ip"] = ip
+    entry.update({k: v for k, v in fields.items() if v is not None})
+    audit.info(json.dumps(entry, default=str))
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +167,16 @@ def expand_scopes(scopes: list[str] | set[str]) -> set[str]:
     return out
 
 
-def scopes_from_groups(groups: list[str], write_groups: list[str], admin_groups: list[str]) -> set[str]:
+def scopes_from_groups(groups: list[str], write_groups: list[str], admin_groups: list[str],
+                       read_groups: list[str] | None = None) -> set[str]:
+    """Scopes a user gets from identity provider groups.
+
+    With no read groups configured, every user the identity provider lets sign
+    in gets rsc.read. With read groups configured, a user must be in a read,
+    write or admin group, or gets no scope at all (and so no token).
+    """
+    if read_groups and not set(groups) & (set(read_groups) | set(write_groups) | set(admin_groups)):
+        return set()
     granted = {SCOPE_READ}
     if set(groups) & set(write_groups):
         granted.add(SCOPE_WRITE)
@@ -181,6 +218,7 @@ class XaaConfig:
     external_groups_claim: str = "groups"
     write_groups: list[str] = field(default_factory=list)
     admin_groups: list[str] = field(default_factory=list)
+    read_groups: list[str] = field(default_factory=list)
 
     @property
     def has_local_auth_server(self) -> bool:
@@ -261,6 +299,7 @@ class XaaConfig:
                    external_jwks_uri=jwks_uri,
                    external_groups_claim=(env.get("RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM") or "groups").strip(),
                    write_groups=write_groups, admin_groups=admin_groups,
+                   read_groups=_split(env.get("RUBRIK_MCP_READ_GROUPS")),
                    oidc_enabled=oidc_enabled)
 
 
@@ -298,13 +337,15 @@ def load_signing_key(path: Path) -> ec.EllipticCurvePrivateKey:
 
 
 def signing_key_for(cfg: "XaaConfig", env: dict[str, str] | None = None,
-                    config_dir: Path | None = None) -> ec.EllipticCurvePrivateKey:
+                    config_dir: Path | None = None, allow_create: bool = True) -> ec.EllipticCurvePrivateKey:
     """The key that signs this server's access tokens.
 
     - Server issues no tokens (external tokens only): an in-memory key that is
       never written to disk and never signs anything.
     - RUBRIK_MCP_SIGNING_KEY_FILE set: load that file (a mounted secret); never create it.
-    - Otherwise: the config-dir key, created on first start.
+    - Otherwise: the config-dir key, created on first start. Only when
+      allow_create is true (a loopback bind address); a server that other
+      hosts reach must load its key from a secret store.
     """
     env = os.environ if env is None else env
     if not cfg.has_local_auth_server:
@@ -312,6 +353,11 @@ def signing_key_for(cfg: "XaaConfig", env: dict[str, str] | None = None,
     explicit = (env.get("RUBRIK_MCP_SIGNING_KEY_FILE") or "").strip()
     if explicit:
         return load_signing_key(Path(explicit).expanduser())
+    if not allow_create:
+        raise AuthConfigError(
+            "RUBRIK_MCP_SIGNING_KEY_FILE is required when the server listens on an address other than "
+            "loopback: create the key once, keep it in your secret store, and mount it as a file "
+            "(see docs/http-signing-key.md)")
     return load_or_create_signing_key(config_dir)
 
 
@@ -403,6 +449,13 @@ class ClientRegistry:
         data[client_id] = entry
         self._save(data)
         return secret
+
+    def remove(self, client_id: str) -> None:
+        data = self._load()
+        if client_id not in data:
+            raise AuthConfigError(f"client {client_id!r} is not registered")
+        del data[client_id]
+        self._save(data)
 
 
 def check_redirect_uri(uri: str) -> None:
@@ -660,13 +713,9 @@ class XaaAuthorizationServer:
             idp_iss=claims["iss"], auth_method="xaa", email=claims.get("email"),
             extra={"id_jag_jti": claims.get("jti")},
         )
-        if self._audit:
-            self._audit.info(json.dumps({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "xaa_token_issued",
-                "sub": claims["sub"], "email": claims.get("email"), "client_id": client_id,
-                "idp_iss": claims["iss"], "scope": scope, "id_jag_jti": claims.get("jti"),
-                "act": claims.get("act"),
-            }))
+        audit_event(self._audit, "xaa_token_issued", sub=claims["sub"], email=claims.get("email"),
+                    client_id=client_id, idp_iss=claims["iss"], scope=scope, id_jag_jti=claims.get("jti"),
+                    act=claims.get("act"))
         # No refresh_token for XAA, by design: the client presents a new ID-JAG.
         return {"access_token": access, "token_type": "Bearer", "expires_in": lifetime, "scope": scope}
 
@@ -674,6 +723,7 @@ class XaaAuthorizationServer:
 
     async def token_endpoint(self, request: Request) -> JSONResponse:
         no_store = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+        remember_client_ip(request)
         ctype = request.headers.get("content-type", "")
         if not ctype.startswith("application/x-www-form-urlencoded"):
             return JSONResponse({"error": "invalid_request", "error_description": "form-encoded body required"},
@@ -684,11 +734,8 @@ class XaaAuthorizationServer:
             # Issuer discovery and key fetch are blocking I/O on a cache miss.
             result = await anyio.to_thread.run_sync(self.redeem, dict(request.headers), form)
         except OAuthError as exc:
-            if self._audit:
-                self._audit.info(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                             "event": "token_denied", "grant_type": form.get("grant_type"),
-                                             "error": exc.error,
-                                             "detail": exc.description}))
+            audit_event(self._audit, "token_denied", grant_type=form.get("grant_type"),
+                        error=exc.error, detail=exc.description)
             headers = dict(no_store)
             if exc.status == 401:
                 headers["WWW-Authenticate"] = 'Basic realm="rubrik-mcp"'
@@ -778,7 +825,7 @@ class LocalTokenVerifier(TokenVerifier):
         groups = [str(g) for g in groups] if isinstance(groups, list) else []
         # Okta uses "scp" as a list, Entra ID "scp" as a string, RFC 9068 "scope".
         token_scopes = _scope_list(claims.get("scp")) or _scope_list(claims.get("scope"))
-        granted = scopes_from_groups(groups, cfg.write_groups, cfg.admin_groups) | set(token_scopes)
+        granted = scopes_from_groups(groups, cfg.write_groups, cfg.admin_groups, cfg.read_groups) | set(token_scopes)
         granted = expand_scopes(granted) & set(cfg.scopes)
         email = claims.get("email") or claims.get("preferred_username") or claims.get("upn")
         aud = claims["aud"]
@@ -820,6 +867,16 @@ class LocalTokenVerifier(TokenVerifier):
 # Admin CLI: rubrik-mcp-xaa
 # ---------------------------------------------------------------------------
 
+def _cli_audit(event: str, **fields: Any) -> None:
+    """Record an administrator change in the audit log file, with the OS user who made it."""
+    from rubrik import audit as audit_mod
+    try:
+        os_user = getpass.getuser()
+    except Exception:
+        os_user = str(os.getuid()) if hasattr(os, "getuid") else None
+    audit_event(audit_mod.file_logger("rubrik.mcp.audit.cli"), event, os_user=os_user, via="rubrik-mcp-xaa", **fields)
+
+
 def admin_main(argv: list[str] | None = None) -> None:
     import argparse
     parser = argparse.ArgumentParser(prog="rubrik-mcp-xaa", description="Manage the AI clients that may connect to rubrik-mcp over HTTP")
@@ -830,17 +887,28 @@ def admin_main(argv: list[str] | None = None) -> None:
     add.add_argument("--redirect-uri", action="append", default=[],
                      help="OAuth redirect URI of the AI client (repeat for more); needed for the sign-in flow")
     add.add_argument("--public", action="store_true", help="public client: no secret (PKCE only)")
+    rm = sub.add_parser("remove-client", help="remove a registered client; its secret stops working at once")
+    rm.add_argument("client_id")
     sub.add_parser("list-clients", help="list registered client IDs")
     args = parser.parse_args(argv)
     reg = ClientRegistry()
     if args.cmd == "add-client":
         scopes = [s for s in args.scopes.replace(",", " ").split() if s]
         secret = reg.add(args.client_id, scopes, redirect_uris=args.redirect_uri, public=args.public)
+        _cli_audit("client_added", client_id=args.client_id, scopes=scopes or None,
+                   redirect_uris=args.redirect_uri or None, public=args.public)
         print(f"client_id:     {args.client_id}")
         if secret:
             print(f"client_secret: {secret}\nStored hashed in {reg.path}. The secret is shown once.")
         else:
             print(f"Public client (no secret). Stored in {reg.path}.")
+    elif args.cmd == "remove-client":
+        try:
+            reg.remove(args.client_id)
+        except AuthConfigError as exc:
+            sys.exit(f"rubrik-mcp-xaa: {exc}")
+        _cli_audit("client_removed", client_id=args.client_id)
+        print(f"Removed client {args.client_id}.")
     else:
         for cid in reg._load():
             print(cid)

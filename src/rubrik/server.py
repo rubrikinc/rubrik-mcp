@@ -36,7 +36,6 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
-from logging.handlers import RotatingFileHandler
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 from typing import Any
@@ -63,42 +62,17 @@ try:
 except ImportError:
     _SEARCH_TYPES_AVAILABLE = False
 
+from rubrik import audit as audit_mod
 from rubrik import policy, version_check
 
 # ---------------------------------------------------------------------------
 # Audit logging
 # ---------------------------------------------------------------------------
 
-def _setup_audit_logger() -> logging.Logger:
-    """Create the rubrik.mcp.audit logger writing JSON lines to <config-dir>/mcp-audit.log.
-
-    Resolves the log directory via policy.rubrik_dir() so it honors $RUBRIK_MCP_CONFIG_DIR.
-    Degrades to a NullHandler on any filesystem error so a log setup failure never
-    prevents the server from starting.
-    """
-    audit = logging.getLogger("rubrik.mcp.audit")
-    audit.setLevel(logging.INFO)
-    audit.propagate = False
-    try:
-        log_dir = policy.rubrik_dir()
-        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        handler = RotatingFileHandler(
-            log_dir / "mcp-audit.log",
-            maxBytes=10 * 1024 * 1024,  # 10 MB
-            backupCount=3,
-            encoding="utf-8",
-        )
-        # Emit the raw message only — JSON is formatted inside audit_tool itself.
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        audit.addHandler(handler)
-    except Exception as exc:
-        audit.addHandler(logging.NullHandler())
-        logging.getLogger(__name__).warning("Audit log setup failed, disabling: %s", exc)
-    return audit
-
-
 logger = logging.getLogger(__name__)
-audit_logger = _setup_audit_logger()
+# JSON lines in <config-dir>/mcp-audit.log (honors $RUBRIK_MCP_CONFIG_DIR); over
+# HTTP, RUBRIK_MCP_AUDIT_LOG=stdout sends them to stdout instead.
+audit_logger = audit_mod.file_logger()
 
 
 _ADMIN_PAT_WARNING = (
@@ -2864,6 +2838,78 @@ def _parse_args(argv: list[str] | None = None):
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
+# (certificate file, key file) when the listener serves HTTPS. Set by _configure_http.
+_HTTP_TLS: tuple[str, str] | None = None
+
+
+def _truthy_env(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _http_tls_files(args, auth_on: bool) -> tuple[str, str] | None:
+    """The listener's TLS certificate and key, from mounted files.
+
+    TLS is required when authentication is on and the server listens on an
+    address other than loopback: tokens, codes and client secrets must not
+    cross the network in clear text, even behind a TLS proxy. Plain HTTP stays
+    allowed on loopback (local tests, or a proxy in the same pod or host), and
+    with RUBRIK_MCP_ALLOW_PLAIN_HTTP for a service mesh that encrypts the hop.
+    """
+    from rubrik import http_auth
+    cert = (os.environ.get("RUBRIK_MCP_TLS_CERT_FILE") or "").strip()
+    key = (os.environ.get("RUBRIK_MCP_TLS_KEY_FILE") or "").strip()
+    if bool(cert) != bool(key):
+        raise http_auth.AuthConfigError("set both RUBRIK_MCP_TLS_CERT_FILE and RUBRIK_MCP_TLS_KEY_FILE, or neither")
+    if cert:
+        cert_path, key_path = Path(cert).expanduser(), Path(key).expanduser()
+        for label, path in (("TLS certificate", cert_path), ("TLS key", key_path)):
+            if not path.is_file():
+                raise http_auth.AuthConfigError(f"{label} file {path} does not exist")
+        http_auth._check_key_file_mode(key_path)
+        return str(cert_path), str(key_path)
+    if auth_on and args.host not in _LOOPBACK_HOSTS and not _truthy_env("RUBRIK_MCP_ALLOW_PLAIN_HTTP"):
+        raise http_auth.AuthConfigError(
+            f"the server listens on {args.host}, which is not loopback, so it needs TLS: set "
+            "RUBRIK_MCP_TLS_CERT_FILE and RUBRIK_MCP_TLS_KEY_FILE (see docs/http.md). Only if a "
+            "service mesh already encrypts traffic to this server, set RUBRIK_MCP_ALLOW_PLAIN_HTTP=true")
+    return None
+
+
+def _check_http_credentials() -> None:
+    """Credential rules for an authenticated HTTP server, which many users share.
+
+    - Every read runs on the read-only service account, so it must be set
+      whenever RSC credentials are set. (With no RSC credentials at all the
+      server runs discovery tools only and calls no RSC API.)
+    - RSC secrets come from files, never from environment variables.
+    """
+    from rubrik import http_auth
+    if os.environ.get("RSC_CLIENT_SECRET"):
+        raise http_auth.AuthConfigError(
+            "RSC_CLIENT_SECRET is not accepted over HTTP: put the service account JSON in a file that only "
+            "the server's user can read, and set RSC_SERVICE_ACCOUNT_FILE to its path")
+    if not _credential_source_present():
+        return
+    read_sa = (os.environ.get("RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE") or "").strip()
+    if not read_sa:
+        raise http_auth.AuthConfigError(
+            "RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE is required over HTTP: every read runs on a read-only "
+            "service account, so that users who can only read never act through the main account "
+            "(see docs/http.md)")
+    if not Path(read_sa).expanduser().is_file():
+        raise http_auth.AuthConfigError(f"read-only service account file {read_sa} does not exist")
+
+
+def _configure_audit_destination() -> None:
+    from rubrik import http_auth
+    dest = (os.environ.get("RUBRIK_MCP_AUDIT_LOG") or "file").strip().lower()
+    if dest not in audit_mod.AUDIT_DESTINATIONS:
+        raise http_auth.AuthConfigError(
+            f"RUBRIK_MCP_AUDIT_LOG must be one of {', '.join(audit_mod.AUDIT_DESTINATIONS)} (got {dest!r})")
+    if dest == "stdout":
+        audit_mod.send_to_stdout(audit_logger)
+        print("[rubrik] audit log: stdout", file=sys.stderr, flush=True)
+
 
 def _configure_http(args) -> None:
     """Apply HTTP transport and auth settings to the FastMCP instance.
@@ -2880,6 +2926,12 @@ def _configure_http(args) -> None:
     # Stateless: no server-side session state to pin a client to one replica.
     mcp.settings.stateless_http = True
 
+    global _HTTP_TLS
+    _configure_audit_destination()
+    _HTTP_TLS = _http_tls_files(args, auth_on=args.auth != "none")
+    if args.auth != "none":
+        _check_http_credentials()
+
     if args.auth == "none":
         if args.host not in _LOOPBACK_HOSTS:
             raise http_auth.AuthConfigError(
@@ -2889,7 +2941,7 @@ def _configure_http(args) -> None:
               file=sys.stderr, flush=True)
     else:
         cfg = http_auth.XaaConfig.from_env()
-        key = http_auth.signing_key_for(cfg)
+        key = http_auth.signing_key_for(cfg, allow_create=args.host in _LOOPBACK_HOSTS)
         authz = http_auth.XaaAuthorizationServer(
             cfg, key, http_auth.ClientRegistry(), audit=audit_logger
         )
@@ -2932,7 +2984,7 @@ def _configure_http(args) -> None:
 
     # Behind a TLS proxy the Host header is the public name, which the SDK's
     # loopback-only allowlist would reject (421). Allow the configured public
-    # host on top of loopback; TLS and hostname policy belong to the proxy.
+    # host on top of loopback.
     from urllib.parse import urlparse
     allowed = [h.strip() for h in os.environ.get("RUBRIK_MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
     for var in ("RUBRIK_MCP_RESOURCE_URL", "RUBRIK_MCP_ISSUER"):
@@ -2950,6 +3002,51 @@ def _configure_http(args) -> None:
         )
     elif args.host not in _LOOPBACK_HOSTS:
         mcp.settings.transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+
+
+class _StripQueryFilter(logging.Filter):
+    """Remove query strings from uvicorn access-log lines.
+
+    /callback carries the identity provider's one-time code and /authorize the
+    client's state; neither belongs in a log. uvicorn passes the path as the
+    third access-log argument.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "?" in args[2]:
+            record.args = (*args[:2], args[2].split("?", 1)[0] + "?[query removed]", *args[3:])
+        return True
+
+
+def _uvicorn_config():
+    """The uvicorn config for the HTTP transport, with TLS 1.2 or later when set.
+
+    Same as FastMCP.run_streamable_http_async, plus TLS and the access-log
+    filter. Built here, not in the SDK, so the SDK stays unmodified.
+    """
+    import ssl
+
+    import uvicorn
+    kwargs: dict[str, Any] = {}
+    if _HTTP_TLS:
+        kwargs = {"ssl_certfile": _HTTP_TLS[0], "ssl_keyfile": _HTTP_TLS[1]}
+    config = uvicorn.Config(
+        mcp.streamable_http_app(), host=mcp.settings.host, port=mcp.settings.port,
+        log_level=mcp.settings.log_level.lower(), **kwargs,
+    )
+    config.load()
+    if config.ssl is not None:
+        config.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+    # uvicorn configures its loggers in Config(), so add the filter after that.
+    logging.getLogger("uvicorn.access").addFilter(_StripQueryFilter())
+    return config
+
+
+def _run_http() -> None:
+    import anyio
+    import uvicorn
+    anyio.run(uvicorn.Server(_uvicorn_config()).serve)
 
 
 def main(argv: list[str] | None = None):
@@ -3021,9 +3118,10 @@ def main(argv: list[str] | None = None):
         _check_admin_pat()
     _load_workflows()
     if args.transport == "http":
-        print(f"[rubrik] serving streamable HTTP on http://{args.host}:{args.port}"
+        scheme = "https" if _HTTP_TLS else "http"
+        print(f"[rubrik] serving streamable HTTP on {scheme}://{args.host}:{args.port}"
               f"{mcp.settings.streamable_http_path}", file=sys.stderr, flush=True)
-        mcp.run(transport="streamable-http")
+        _run_http()
     else:
         mcp.run()
 

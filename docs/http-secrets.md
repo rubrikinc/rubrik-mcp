@@ -9,10 +9,12 @@ rotate it and how to cut off access fast.
 | Secret | What it does | Setting | Needed for |
 |--------|--------------|---------|------------|
 | RSC service account | Lets the server call RSC. Its RSC role is the upper limit for every user. | `RSC_SERVICE_ACCOUNT_FILE` | All paths |
-| Read-only RSC service account | Used for every read, for every user. Only the write tools use the main account. | `RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE` | Optional, recommended |
+| Read-only RSC service account | Used for every read, for every user. Only the write tools use the main account. | `RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE` | All paths (required) |
 | Token signing key | Signs the access tokens that the server issues. See [token signing key](http-signing-key.md). | `RUBRIK_MCP_SIGNING_KEY_FILE` | SSO sign-in, Okta XAA |
 | OIDC client secret | Lets the server sign users in through your identity provider. | `RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE` | SSO sign-in |
-| Registered client secrets | Let registered AI clients get tokens. The server stores only hashes. | `xaa-clients.json` in the config folder | SSO sign-in, Okta XAA |
+| TLS key | Lets the server serve HTTPS to your proxy. | `RUBRIK_MCP_TLS_KEY_FILE` | All paths, off loopback |
+| DCR initial access token | Lets a client register itself at `/register`, if you turn dynamic client registration on. | `RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE` | SSO sign-in, only with DCR on |
+| Registered client secrets | Let registered AI clients get tokens. The server makes each secret with `secrets.token_urlsafe(32)` (256 bits) and stores only its SHA-256 hash. | `xaa-clients.json` in the config folder | SSO sign-in, Okta XAA |
 
 The server also writes the RSC access token (not the secret) to
 `~/.rsc/token_cache_<hash>.json`, with mode `0600`, until the token expires.
@@ -35,12 +37,13 @@ audit log. It sends the RSC secret only to the RSC token endpoint.
    `defaultMode: 0400`, or `0440` with `fsGroup` if the container does not run
    as the file's owner.
 
-   *Why:* the server refuses to start if other users can read the signing key
-   or the OIDC secret file.
+   *Why:* the server refuses to start if other users can read the signing key,
+   the TLS key or a secret file.
 
-> **Note:** `RSC_CLIENT_ID` and `RSC_CLIENT_SECRET`, and
-> `RUBRIK_MCP_OIDC_CLIENT_SECRET`, still work as environment variables. Use
-> them only where you cannot mount files.
+In HTTP mode the server does not accept secrets from environment variables. It
+refuses to start if `RSC_CLIENT_SECRET` or `RUBRIK_MCP_OIDC_CLIENT_SECRET` is
+set. Off loopback, it also refuses to create a signing key in the config folder:
+mount the key from your secret store.
 
 ## Rotate a secret
 
@@ -75,6 +78,12 @@ think a secret leaked.
 *This does:* all tokens that the server issued become invalid. AI clients get
 new tokens on their next request.
 
+### TLS certificate and key
+
+1. Get a new certificate and key from your certificate authority.
+2. Replace the mounted files.
+3. Restart the server. It reads the certificate only when it starts.
+
 ### OIDC client secret
 
 1. In your identity provider, create a new client secret for the Rubrik MCP
@@ -87,7 +96,12 @@ new tokens on their next request.
 
 1. Run `rubrik-mcp-xaa add-client <client_id>` with a new client ID, and give the
    new secret to the AI client.
-2. Remove the old client from `xaa-clients.json`, and restart the server.
+2. Run `rubrik-mcp-xaa remove-client <old_client_id>`.
+
+*This does:* the old secret stops working at once. The server reads the client
+registry on each request, so no restart is needed. The command writes
+`client_added` and `client_removed` entries, with your operating system user,
+to `mcp-audit.log` in the config folder.
 
 ## Cut off access fast
 

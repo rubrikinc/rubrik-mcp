@@ -16,33 +16,42 @@ Two things live here:
    a code; ``/token`` exchanges it for an access token and a rotating refresh
    token. The sign-in lasts ``RUBRIK_MCP_SESSION_HOURS`` (default 8).
 
-Scopes on this path come from identity provider groups: every user the
-provider lets sign in gets ``rsc.read``; members of the configured groups also
-get ``rsc.write`` or ``rsc.workflows.admin``. Who may sign in at all is decided
-in the identity provider (app assignment), not here.
+Scopes on this path come from identity provider groups. Without
+``RUBRIK_MCP_READ_GROUPS``, every user the provider lets sign in gets
+``rsc.read``; with it, only members of the read, write or admin groups can sign
+in. Members of the configured groups also get ``rsc.write`` or
+``rsc.workflows.admin``. Limit who can sign in in the identity provider too
+(app assignment).
 
 Clients identify themselves in one of three ways: a Client ID Metadata
 Document (CIMD, the client ID is an https URL), a client an administrator
 registered with ``rubrik-mcp-xaa add-client --redirect-uri ...``, or dynamic
-client registration (DCR, off unless ``RUBRIK_MCP_DCR_ENABLED`` is true).
+client registration (DCR, off unless ``RUBRIK_MCP_DCR_ENABLED`` is true; it
+then needs an RFC 7591 initial access token).
 
 Configuration (environment):
 
     RUBRIK_MCP_OIDC_ISSUER         Identity provider issuer, e.g. https://acme.okta.com
                                    or https://login.microsoftonline.com/<tenant>/v2.0
     RUBRIK_MCP_OIDC_CLIENT_ID      Client ID of the app for this server in the provider
-    RUBRIK_MCP_OIDC_CLIENT_SECRET  Its client secret
     RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE
-                                   File that holds the client secret (for example a
-                                   mounted secret). Use instead of the variable above.
+                                   File that holds its client secret (for example a
+                                   mounted secret). The secret is not accepted from an
+                                   environment variable.
     RUBRIK_MCP_OIDC_SCOPES         Scopes to request. Default "openid profile email".
                                    Okta needs "groups" added to send group names.
     RUBRIK_MCP_OIDC_GROUPS_CLAIM   ID token claim that holds groups. Default "groups".
+    RUBRIK_MCP_READ_GROUPS         If set, only members of these groups (or of the
+                                   write or admin groups) can sign in
     RUBRIK_MCP_WRITE_GROUPS        Groups whose members get rsc.write
     RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS
                                    Groups whose members get rsc.workflows.admin
     RUBRIK_MCP_SESSION_HOURS       Sign-in lifetime for refresh tokens. Default 8.
     RUBRIK_MCP_DCR_ENABLED         "true" to allow dynamic client registration.
+    RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE
+                                   File that holds the initial access token a client
+                                   must send (Authorization: Bearer) to /register.
+                                   Required when DCR is on.
 
 State (sign-in sessions, codes, refresh tokens) is kept in memory, so one
 server process holds it. More than one replica needs a shared store.
@@ -73,8 +82,8 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 
 from rubrik.http_auth import (
     AuthConfigError, ClientRegistry, OAuthError, XaaConfig,
-    _check_key_file_mode, _check_url, _scope_list, _split, check_redirect_uri, mint_access_token,
-    scopes_from_groups,
+    _check_key_file_mode, _check_url, _scope_list, _split, audit_event, check_redirect_uri, mint_access_token,
+    remember_client_ip, scopes_from_groups,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,29 +102,34 @@ def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _read_oidc_client_secret(env) -> str:
-    """The OIDC client secret, from RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE or the variable.
+def _read_secret_file(var: str, label: str, env) -> str:
+    """A secret from the file named by env[var]. Empty string when var is unset.
 
-    A file (for example a mounted Kubernetes secret) keeps the secret out of the
-    process environment and the container definition. Setting both is an error,
-    so it is always clear which secret the server uses.
+    The file must not be readable by other users. Secrets come from files (for
+    example a mounted Kubernetes secret), never from environment variables, so
+    they stay out of the process environment and the container definition.
     """
     from pathlib import Path
-    value = (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET") or "").strip()
-    file_name = (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE") or "").strip()
+    file_name = (env.get(var) or "").strip()
     if not file_name:
-        return value
-    if value:
-        raise AuthConfigError(
-            "set RUBRIK_MCP_OIDC_CLIENT_SECRET or RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE, not both")
+        return ""
     path = Path(file_name).expanduser()
     if not path.is_file():
-        raise AuthConfigError(f"OIDC client secret file {path} does not exist")
+        raise AuthConfigError(f"{label} file {path} does not exist")
     _check_key_file_mode(path)
     secret = path.read_text().strip()
     if not secret:
-        raise AuthConfigError(f"OIDC client secret file {path} is empty")
+        raise AuthConfigError(f"{label} file {path} is empty")
     return secret
+
+
+def _read_oidc_client_secret(env) -> str:
+    """The OIDC client secret, from RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE only."""
+    if (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET") or "").strip():
+        raise AuthConfigError(
+            "RUBRIK_MCP_OIDC_CLIENT_SECRET is not accepted: put the secret in a file that only the "
+            "server's user can read, and set RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE to its path")
+    return _read_secret_file("RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE", "OIDC client secret", env)
 
 
 @dataclass(frozen=True)
@@ -129,6 +143,8 @@ class OidcConfig:
     admin_groups: list[str] = field(default_factory=list)
     session_hours: int = 8
     dcr_enabled: bool = False
+    read_groups: list[str] = field(default_factory=list)
+    dcr_initial_access_token: str = ""
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "OidcConfig | None":
@@ -140,8 +156,7 @@ class OidcConfig:
         client_id = (env.get("RUBRIK_MCP_OIDC_CLIENT_ID") or "").strip()
         client_secret = _read_oidc_client_secret(env)
         missing = [n for n, v in (("RUBRIK_MCP_OIDC_CLIENT_ID", client_id),
-                                  ("RUBRIK_MCP_OIDC_CLIENT_SECRET or RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE",
-                                   client_secret)) if not v]
+                                  ("RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE", client_secret)) if not v]
         if missing:
             raise AuthConfigError(f"OIDC sign-in needs: {', '.join(missing)}")
         _check_url("RUBRIK_MCP_OIDC_ISSUER", issuer)
@@ -154,16 +169,27 @@ class OidcConfig:
             raise AuthConfigError("RUBRIK_MCP_SESSION_HOURS must be a whole number of hours")
         if not 1 <= hours <= 24 * 30:
             raise AuthConfigError("RUBRIK_MCP_SESSION_HOURS must be between 1 and 720")
+        dcr_enabled = _truthy(env.get("RUBRIK_MCP_DCR_ENABLED"))
+        dcr_token = ""
+        if dcr_enabled:
+            dcr_token = _read_secret_file("RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE", "DCR initial access token", env)
+            if not dcr_token:
+                raise AuthConfigError(
+                    "RUBRIK_MCP_DCR_ENABLED needs RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE: /register must not "
+                    "accept registrations from anyone who can reach it")
+            if len(dcr_token) < 32:
+                raise AuthConfigError("the DCR initial access token must be at least 32 characters")
         return cls(
             issuer=issuer, client_id=client_id, client_secret=client_secret, scopes=scopes,
             groups_claim=(env.get("RUBRIK_MCP_OIDC_GROUPS_CLAIM") or "groups").strip(),
             write_groups=_split(env.get("RUBRIK_MCP_WRITE_GROUPS")),
             admin_groups=_split(env.get("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS")),
-            session_hours=hours, dcr_enabled=_truthy(env.get("RUBRIK_MCP_DCR_ENABLED")),
+            session_hours=hours, dcr_enabled=dcr_enabled,
+            read_groups=_split(env.get("RUBRIK_MCP_READ_GROUPS")), dcr_initial_access_token=dcr_token,
         )
 
     def scopes_for(self, groups: list[str]) -> set[str]:
-        return scopes_from_groups(groups, self.write_groups, self.admin_groups)
+        return scopes_from_groups(groups, self.write_groups, self.admin_groups, self.read_groups)
 
 
 # ---------------------------------------------------------------------------
@@ -419,10 +445,7 @@ class InteractiveAuth:
         return f"{self._base}/callback"
 
     def _log(self, event: str, **fields: Any) -> None:
-        if self._audit:
-            self._audit.info(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                                         "event": event, **{k: v for k, v in fields.items() if v is not None}},
-                                        default=str))
+        audit_event(self._audit, event, **fields)
 
     def _session(self, request: Request) -> dict[str, Any] | None:
         sid = request.cookies.get(_SESSION_COOKIE)
@@ -468,6 +491,7 @@ class InteractiveAuth:
         return RedirectResponse(url, status_code=302)
 
     async def callback(self, request: Request) -> Response:
+        remember_client_ip(request)
         q = request.query_params
         pending = self._pending.pop(q.get("state", ""))
         if pending is None:
@@ -487,13 +511,21 @@ class InteractiveAuth:
                          "<a href='/login'>Sign in again</a>.</p>", 403)
         groups = claims.get(self.oidc.groups_claim) or []
         groups = [str(g) for g in groups] if isinstance(groups, list) else []
+        scopes = self.oidc.scopes_for(groups)
+        if not scopes:
+            # RUBRIK_MCP_READ_GROUPS is set and the user is in none of the groups.
+            self._log("sso_sign_in_denied", sub=str(claims["sub"]),
+                      email=claims.get("email") or claims.get("preferred_username"), idp_iss=self.oidc.issuer,
+                      reason="not in a read, write or admin group")
+            return _page("No access", "<p>Your account is not in a group that may use this Rubrik MCP server. "
+                         "Ask your administrator for access.</p>", 403)
         user = {"sub": str(claims["sub"]), "email": claims.get("email") or claims.get("preferred_username"),
                 "name": claims.get("name"), "groups": groups, "iss": self.oidc.issuer,
                 "signed_in": _now(), "expires": _now() + self.oidc.session_hours * 3600}
         sid = secrets.token_urlsafe(32)
         self._sessions.put(sid, user, self.oidc.session_hours * 3600)
         self._log("sso_sign_in", sub=user["sub"], email=user["email"], idp_iss=user["iss"],
-                  scopes=sorted(self.oidc.scopes_for(groups)))
+                  scopes=sorted(scopes))
         response = RedirectResponse(pending["next"], status_code=302)
         self._set_session_cookie(response, sid)
         return response
@@ -530,6 +562,7 @@ class InteractiveAuth:
         return RedirectResponse(f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
 
     async def authorize(self, request: Request) -> Response:
+        remember_client_ip(request)
         if request.method == "POST":
             return await self._consent_decision(request)
         q = dict(request.query_params)
@@ -604,12 +637,17 @@ class InteractiveAuth:
         if form.get("decision") != "allow":
             self._log("oauth_consent_denied", sub=req["user"]["sub"], client_id=req["client"]["client_id"])
             return self._authorize_error(req["redirect_uri"], req["state"], "access_denied", "the user denied access")
+        self._log("oauth_consent_approved", sub=req["user"]["sub"], email=req["user"].get("email"),
+                  client_id=req["client"]["client_id"], scope=req["scope"],
+                  redirect_host=urlparse(req["redirect_uri"]).hostname)
         return self._issue_code(req)
 
     def _issue_code(self, req: dict[str, Any]) -> Response:
         code = secrets.token_urlsafe(32)
         self._codes.put(code, {k: req[k] for k in ("client", "redirect_uri", "user", "scope", "code_challenge")},
                         _CODE_TTL)
+        self._log("oauth_code_issued", sub=req["user"]["sub"], client_id=req["client"]["client_id"],
+                  scope=req["scope"], redirect_host=urlparse(req["redirect_uri"]).hostname)
         params = {"code": code, "iss": self.xaa.issuer}
         if req["state"]:
             params["state"] = req["state"]
@@ -629,7 +667,8 @@ class InteractiveAuth:
         if not secret or self._clients.authenticate(cid, secret) is None:
             raise OAuthError("invalid_client", "client authentication failed", 401)
 
-    def _tokens(self, grant: dict[str, Any], family: str, session_expires: int) -> dict[str, Any]:
+    def _tokens(self, grant: dict[str, Any], family: str, session_expires: int,
+                grant_type: str = "authorization_code") -> dict[str, Any]:
         user, client = grant["user"], grant["client"]
         remaining = session_expires - _now()
         if remaining <= 0:
@@ -640,8 +679,8 @@ class InteractiveAuth:
         refresh = secrets.token_urlsafe(32)
         self._refresh.put(refresh, {"grant": grant, "family": family, "session_expires": session_expires,
                                     "used": False}, remaining)
-        self._log("oauth_token_issued", sub=user["sub"], email=user.get("email"), client_id=client["client_id"],
-                  idp_iss=user["iss"], scope=grant["scope"])
+        self._log("oauth_token_issued", grant_type=grant_type, sub=user["sub"], email=user.get("email"),
+                  client_id=client["client_id"], idp_iss=user["iss"], scope=grant["scope"])
         return {"access_token": access, "token_type": "Bearer", "expires_in": lifetime,
                 "refresh_token": refresh, "scope": grant["scope"]}
 
@@ -670,15 +709,24 @@ class InteractiveAuth:
                       client_id=entry["grant"]["client"]["client_id"], revoked=revoked)
             raise OAuthError("invalid_grant", "the refresh token was already used; sign in again")
         entry["used"] = True
-        return self._tokens(entry["grant"], family=entry["family"], session_expires=entry["session_expires"])
+        return self._tokens(entry["grant"], family=entry["family"], session_expires=entry["session_expires"],
+                            grant_type="refresh_token")
 
     # -- dynamic client registration ---------------------------------------------
 
     async def register(self, request: Request) -> Response:
         no_store = {"Cache-Control": "no-store"}
+        remember_client_ip(request)
         if not self.oidc.dcr_enabled:
             return JSONResponse({"error": "invalid_request", "error_description": "dynamic registration is off"},
                                 status_code=404, headers=no_store)
+        # RFC 7591 section 3: registration needs the initial access token.
+        auth = request.headers.get("authorization", "")
+        presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+        if not presented or not secrets.compare_digest(presented, self.oidc.dcr_initial_access_token):
+            self._log("dcr_registration_denied", reason="missing or wrong initial access token")
+            return JSONResponse({"error": "invalid_token", "error_description": "an initial access token is required"},
+                                status_code=401, headers={**no_store, "WWW-Authenticate": 'Bearer realm="rubrik-mcp"'})
         try:
             body = await request.json()
             uris = body.get("redirect_uris")

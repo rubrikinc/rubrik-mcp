@@ -23,8 +23,8 @@ Rubrik and your identity provider, has it or needs it.
 
 | Setup | What to do |
 |-------|------------|
-| One server, one replica, persistent config folder | Nothing. The server creates `xaa-signing-key.pem` in its config folder on first start and uses it after that. |
-| More than one replica, or a container platform | Create the key once, keep it in your secret store, and give it to every replica with `RUBRIK_MCP_SIGNING_KEY_FILE`. Follow the steps below. |
+| Local test on a loopback address (`--host 127.0.0.1`) | Nothing. The server creates `xaa-signing-key.pem` in its config folder on first start and uses it after that. |
+| Any server that other hosts reach, more than one replica, or a container platform | Required: create the key once, keep it in your secret store, and give it to every replica with `RUBRIK_MCP_SIGNING_KEY_FILE`. Follow the steps below. |
 
 ## Steps for a shared key
 

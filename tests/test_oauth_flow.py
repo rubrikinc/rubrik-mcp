@@ -76,6 +76,13 @@ class FakeIdP:
         return _Key(self.key.public_key())
 
 
+def _secret_file(tmp_path, name="oidc-secret", value="app-secret"):
+    f = tmp_path / name
+    f.write_text(value)
+    f.chmod(0o600)
+    return str(f)
+
+
 def _cimd_doc(client_id):
     return {"client_id": client_id, "client_name": "Example AI", "redirect_uris": [CLIENT_CB]}
 
@@ -88,8 +95,10 @@ def app(monkeypatch, tmp_path, idp_key):
 
     env = {"RUBRIK_MCP_CONFIG_DIR": str(tmp_path), "RUBRIK_MCP_ISSUER": ISSUER,
            "RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "mcp-app",
-           "RUBRIK_MCP_OIDC_CLIENT_SECRET": "app-secret", "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers"}
-    for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_DCR_ENABLED"):
+           "RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE": _secret_file(tmp_path),
+           "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers"}
+    for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_DCR_ENABLED",
+              "RUBRIK_MCP_OIDC_CLIENT_SECRET", "RUBRIK_MCP_READ_GROUPS"):
         monkeypatch.delenv(k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -168,7 +177,7 @@ def _token(ctx, **form):
 
 # --- the full flow -----------------------------------------------------------
 
-def test_full_flow_cimd_client_with_write_group(app):
+def test_full_flow_cimd_client_with_write_group(app, tmp_path):
     verifier, challenge = _pkce()
     loc = _sign_in_then_authorize(app, _authorize_params(challenge), groups=["rubrik-writers"])
     code = _code_from(loc)
@@ -193,6 +202,17 @@ def test_full_flow_cimd_client_with_write_group(app):
     assert r3.status_code == 400 and r3.json()["error"] == "invalid_grant"
     r4 = _token(app, grant_type="refresh_token", refresh_token=r2.json()["refresh_token"], client_id=CIMD_ID)
     assert r4.status_code == 400
+
+    # Each step of the sign-in and token flow is audited, with the client address.
+    import json
+    events = [json.loads(x) for x in (tmp_path / "audit.log").read_text().splitlines()]
+    names = [e["event"] for e in events]
+    for name in ("sso_sign_in", "oauth_consent_approved", "oauth_code_issued", "oauth_token_issued",
+                 "oauth_refresh_reuse"):
+        assert name in names, names
+    issued = [e for e in events if e["event"] == "oauth_token_issued"]
+    assert [e["grant_type"] for e in issued] == ["authorization_code", "refresh_token"]
+    assert all(e.get("client_ip") for e in events if e["event"] != "sso_sign_in_failed")
 
 
 def test_user_without_group_gets_read_only(app):
@@ -346,10 +366,20 @@ def test_dcr_off_by_default(app):
     assert r.status_code == 404
 
 
+DCR_TOKEN = "i" * 40
+
+
 def test_dcr_when_enabled(app, monkeypatch):
     import dataclasses
-    app.interactive.oidc = dataclasses.replace(app.interactive.oidc, dcr_enabled=True)
-    r = app.client.post("/register", json={"redirect_uris": [CLIENT_CB], "client_name": "Copilot Studio"})
+    app.interactive.oidc = dataclasses.replace(app.interactive.oidc, dcr_enabled=True,
+                                               dcr_initial_access_token=DCR_TOKEN)
+    body = {"redirect_uris": [CLIENT_CB], "client_name": "Copilot Studio"}
+    # No token, or the wrong one: refused, and nothing is registered.
+    assert app.client.post("/register", json=body).status_code == 401
+    r = app.client.post("/register", json=body, headers={"Authorization": "Bearer " + "x" * 40})
+    assert r.status_code == 401 and r.headers["WWW-Authenticate"].startswith("Bearer")
+    auth = {"Authorization": f"Bearer {DCR_TOKEN}"}
+    r = app.client.post("/register", json=body, headers=auth)
     assert r.status_code == 201, r.text
     cid = r.json()["client_id"]
     assert "client_secret" not in r.json()
@@ -359,7 +389,33 @@ def test_dcr_when_enabled(app, monkeypatch):
     r = _token(app, grant_type="authorization_code", code=code, redirect_uri=CLIENT_CB,
                client_id=cid, code_verifier=verifier)
     assert r.status_code == 200
-    assert app.client.post("/register", json={"redirect_uris": ["http://evil.example.com/cb"]}).status_code == 400
+    assert app.client.post("/register", json={"redirect_uris": ["http://evil.example.com/cb"]},
+                           headers=auth).status_code == 400
+
+
+def test_dcr_needs_an_initial_access_token_file(tmp_path):
+    env = _oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=_secret_file(tmp_path), RUBRIK_MCP_DCR_ENABLED="true")
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE"):
+        oauth_flow.OidcConfig.from_env(env)
+    env["RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE"] = _secret_file(tmp_path, "dcr", "short")
+    with pytest.raises(http_auth.AuthConfigError, match="at least 32"):
+        oauth_flow.OidcConfig.from_env(env)
+    env["RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE"] = _secret_file(tmp_path, "dcr", DCR_TOKEN)
+    assert oauth_flow.OidcConfig.from_env(env).dcr_initial_access_token == DCR_TOKEN
+
+
+def test_read_groups_limit_sign_in(app, monkeypatch):
+    import dataclasses
+    app.interactive.oidc = dataclasses.replace(app.interactive.oidc, read_groups=["rubrik-readers"])
+    app.idp.claims = {"groups": ["everyone"]}
+    r = app.client.get("/login")
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    app.idp.nonce = app.interactive._pending.get(state)["nonce"]
+    r = app.client.get(f"/callback?code=abc&state={state}")
+    assert r.status_code == 403 and "not in a group" in r.text
+    assert oauth_flow.OidcConfig.scopes_for(app.interactive.oidc, ["rubrik-readers"]) == {"rsc.read"}
+    # A write group member needs no read group membership.
+    assert "rsc.write" in app.interactive.oidc.scopes_for(["rubrik-writers"])
 
 
 def test_cimd_document_must_match():
@@ -444,12 +500,13 @@ def test_server_needs_xaa_or_oidc():
         http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER})
 
 
-def test_oidc_config_validation():
+def test_oidc_config_validation(tmp_path):
     assert oauth_flow.OidcConfig.from_env({}) is None
     with pytest.raises(http_auth.AuthConfigError, match="CLIENT_ID"):
         oauth_flow.OidcConfig.from_env({"RUBRIK_MCP_OIDC_ISSUER": IDP})
     cfg = oauth_flow.OidcConfig.from_env({"RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "a",
-                                          "RUBRIK_MCP_OIDC_CLIENT_SECRET": "b", "RUBRIK_MCP_OIDC_SCOPES": "email groups",
+                                          "RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE": _secret_file(tmp_path),
+                                          "RUBRIK_MCP_OIDC_SCOPES": "email groups",
                                           "RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS": "admins"})
     assert cfg.scopes[0] == "openid" and cfg.session_hours == 8 and not cfg.dcr_enabled
     assert cfg.scopes_for(["admins"]) == {"rsc.read", "rsc.workflows.admin"}
@@ -471,9 +528,11 @@ def test_oidc_client_secret_file_errors(tmp_path):
     f = tmp_path / "oidc-secret"
     f.write_text("s")
     f.chmod(0o600)
-    with pytest.raises(http_auth.AuthConfigError, match="not both"):
-        oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET="v",
-                                                 RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(f)))
+    # The secret is never taken from an environment variable, alone or with the file.
+    for extra in ({"RUBRIK_MCP_OIDC_CLIENT_SECRET": "v"},
+                  {"RUBRIK_MCP_OIDC_CLIENT_SECRET": "v", "RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE": str(f)}):
+        with pytest.raises(http_auth.AuthConfigError, match="is not accepted"):
+            oauth_flow.OidcConfig.from_env(_oidc_env(**extra))
     with pytest.raises(http_auth.AuthConfigError, match="does not exist"):
         oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(tmp_path / "nope")))
     f.write_text("  \n")

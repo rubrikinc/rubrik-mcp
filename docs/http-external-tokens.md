@@ -30,6 +30,7 @@ keeps no sign-in state. You can run as many replicas as you need.
    | `RUBRIK_MCP_EXTERNAL_AUDIENCE` | no | The audience that tokens must have. Default: `<issuer>/mcp`. |
    | `RUBRIK_MCP_EXTERNAL_JWKS_URI` | no | The URL of the issuer's signing keys, if the issuer publishes no discovery document. The server uses these keys to check token signatures. |
    | `RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM` | no | The claim that holds groups. Default `groups`. |
+   | `RUBRIK_MCP_READ_GROUPS` | no | If set, a token gets `rsc.read` from groups only when the user is in one of these groups (or a write or admin group). Without it, every valid token gets `rsc.read`. |
    | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. |
    | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. |
 
