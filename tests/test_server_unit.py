@@ -428,6 +428,65 @@ def test_assign_sla_do_not_protect_with_retroactive_is_invalid():
                             assign_type="doNotProtect", should_apply_to_existing_snapshots=True)
 
 
+@pytest.mark.parametrize("value", ["false", "true", 0, 1])
+def test_assign_sla_rejects_non_boolean_choice_before_policy(value):
+    # Workflow steps bypass pydantic, so "false" would be truthy. Reject any
+    # non-bool before the policy check, whatever the switches say, and send nothing.
+    from rubrik import policy as pol_mod
+    for retro in (True, False):
+        data = pol_mod.default_data()
+        data["assign_sla"]["allow_retroactive_retention"] = retro
+        inst = MagicMock()
+        with patch.object(server, "RSCClient", return_value=inst), \
+             patch.object(server, "_get_policy", return_value=pol_mod.Policy(data)):
+            with pytest.raises(ValueError, match="must be true or false"):
+                server.rsc_assign_sla(object_ids=["fid-1"], sla_id="sla-1",
+                                      should_apply_to_existing_snapshots=value)
+        inst.execute.assert_not_called()
+
+
+def test_assign_sla_string_false_through_a_workflow_is_rejected(monkeypatch):
+    # The workflow engine calls the tool function directly with JSON args.
+    from rubrik import policy as pol_mod
+    data = pol_mod.default_data()
+    data["assign_sla"]["allow_retroactive_retention"] = True
+    monkeypatch.setattr(server, "_TOOL_REGISTRY",
+                        {**server._TOOL_REGISTRY, "rsc_assign_sla": server._WRITE_TOOLS["rsc_assign_sla"]})
+    spec = {"name": "move_to_sla", "steps": [{
+        "id": "a", "mcp": "rubrik", "tool": "rsc_assign_sla",
+        "args": {"object_ids": ["fid-1"], "sla_id": "sla-1",
+                 "should_apply_to_existing_snapshots": "${_args.apply}"}}]}
+    inst = MagicMock()
+    with patch.object(server, "RSCClient", return_value=inst), \
+         patch.object(server, "_get_policy", return_value=pol_mod.Policy(data)):
+        with pytest.raises(ValueError, match="must be true or false"):
+            server._execute_workflow(spec, {"apply": "false"})
+    inst.execute.assert_not_called()
+
+
+def test_assign_sla_do_not_protect_with_true_is_invalid_before_policy():
+    # RSC rejects this combination, so the caller gets the real reason, not a
+    # PolicyDenied that tells an operator to turn on a switch.
+    with pytest.raises(ValueError, match="cannot be used with assign_type='doNotProtect'"):
+        _assign_sla_payload(assign_type="doNotProtect", should_apply_to_existing_snapshots=True)
+
+
+@pytest.mark.parametrize("bad", ["DoNotProtect", "protect", ""])
+def test_assign_sla_rejects_unknown_assign_type(bad):
+    inst = MagicMock()
+    with patch.object(server, "RSCClient", return_value=inst):
+        with pytest.raises(ValueError, match="assign_type must be one of"):
+            server.rsc_assign_sla(object_ids=["fid-1"], assign_type=bad,
+                                  should_apply_to_existing_snapshots=False)
+    inst.execute.assert_not_called()
+
+
+def test_assign_sla_do_not_protect_accepts_explicit_false_and_omits_it():
+    payload = _assign_sla_payload({"allow_do_not_protect": True}, assign_type="doNotProtect",
+                                  should_apply_to_existing_snapshots=False)
+    assert "shouldApplyToExistingSnapshots" not in payload
+
+
 def test_assign_sla_policy_block_is_audited_as_denied():
     # PolicyDenied maps to status "denied" in the audit wrapper.
     assert issubclass(server.PolicyDenied, PermissionError)

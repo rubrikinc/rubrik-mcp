@@ -1601,6 +1601,9 @@ def rsc_onboard_host(
     )
 
 
+_ASSIGN_SLA_TYPES = ("protectWithSlaId", "doNotProtect", "noAssignment")
+
+
 def rsc_assign_sla(
     object_ids: list[str],
     sla_id: str | None = None,
@@ -1653,38 +1656,36 @@ def rsc_assign_sla(
     Returns:
         SlaAssignResult ({success: bool}).
     """
-    pol = _get_policy()
-    blocked = []
-    if should_apply_to_existing_snapshots and not pol.assign_sla_allows("allow_retroactive_retention"):
-        blocked.append(("applying the SLA's retention to existing snapshots",
-                        "assign_sla.allow_retroactive_retention"))
-    if assign_type == "doNotProtect" and not pol.assign_sla_allows("allow_do_not_protect"):
-        blocked.append(("doNotProtect (stopping new backups)", "assign_sla.allow_do_not_protect"))
-    if blocked:
-        what = " and ".join(b[0] for b in blocked)
-        keys = " and ".join(b[1] for b in blocked)
-        raise PolicyDenied(
-            f"{what} is turned off by the MCP gating policy on this server ({policy.policy_path()}). "
-            f"Do not retry. Tell the user that an operator can allow it by setting {keys} to true "
-            "in that file. Do not offer to edit the policy file, and do not modify it yourself. "
-            "Assigning an SLA without these options is still allowed."
+    # 1. Argument checks, before any policy check, so a malformed call gets the
+    #    real reason and never a policy message.
+    if assign_type not in _ASSIGN_SLA_TYPES:
+        raise ValueError(
+            f"assign_type must be one of {', '.join(_ASSIGN_SLA_TYPES)} (got {assign_type!r})."
         )
-
+    # Workflow steps call this function directly, without pydantic's coercion,
+    # so a workflow can pass "false" or 0. Accept only real booleans: a string
+    # "false" is truthy and would otherwise apply retention to existing snapshots.
+    if should_apply_to_existing_snapshots is not None and not isinstance(should_apply_to_existing_snapshots, bool):
+        raise ValueError(
+            "should_apply_to_existing_snapshots must be true or false (a JSON boolean), not "
+            f"{should_apply_to_existing_snapshots!r} ({type(should_apply_to_existing_snapshots).__name__})."
+        )
     if assign_type == "protectWithSlaId" and not sla_id:
         raise ValueError(
             "sla_id is required when assign_type='protectWithSlaId'. "
             "Discover SLA Domain IDs via the slaDomains query "
             "(use rsc_get_sla_domains or rsc_execute_operation)."
         )
+    pol = _get_policy()
     if assign_type == "doNotProtect":
-        if should_apply_to_existing_snapshots:
+        if should_apply_to_existing_snapshots is True:
             raise ValueError(
                 "should_apply_to_existing_snapshots cannot be used with assign_type='doNotProtect'; "
                 "RSC rejects the combination. Existing snapshots are kept when protection stops."
             )
     elif should_apply_to_existing_snapshots is None:
         # No default on purpose: the choice changes existing snapshots in either
-        # direction, and RSC's own default differs by workload type.
+        # direction, and an omitted flag means different things by workload type.
         if not pol.assign_sla_allows("allow_retroactive_retention"):
             raise ValueError(
                 "should_apply_to_existing_snapshots is required. This server's MCP policy does not "
@@ -1700,6 +1701,23 @@ def rsc_assign_sla(
             "with true or false."
         )
 
+    # 2. Policy checks, only for well-formed calls.
+    blocked = []
+    if should_apply_to_existing_snapshots is True and not pol.assign_sla_allows("allow_retroactive_retention"):
+        blocked.append(("applying the SLA's retention to existing snapshots",
+                        "assign_sla.allow_retroactive_retention"))
+    if assign_type == "doNotProtect" and not pol.assign_sla_allows("allow_do_not_protect"):
+        blocked.append(("doNotProtect (stopping new backups)", "assign_sla.allow_do_not_protect"))
+    if blocked:
+        what = " and ".join(b[0] for b in blocked)
+        keys = " and ".join(b[1] for b in blocked)
+        raise PolicyDenied(
+            f"{what} is turned off by the MCP gating policy on this server ({policy.policy_path()}). "
+            f"Do not retry. Tell the user that an operator can allow it by setting {keys} to true "
+            "in that file. Do not offer to edit the policy file, and do not modify it yourself. "
+            "Assigning an SLA without these options is still allowed."
+        )
+
     input_payload: dict[str, Any] = {
         "objectIds": object_ids,
         "slaDomainAssignType": assign_type,
@@ -1709,11 +1727,13 @@ def rsc_assign_sla(
     if applicable_workload_type:
         input_payload["applicableWorkloadType"] = applicable_workload_type
     # Always send the caller's choice explicitly. If the flag is omitted, RSC
-    # treats it as true for CDM workloads and false for others, so leaving it
-    # out would make the same call behave differently by workload type. RSC
-    # rejects the flag with doNotProtect, so it is left out there.
+    # leaves it to the cluster's default for CDM workloads and treats it as
+    # false for other workloads, so leaving it out would make the same call
+    # behave differently by workload type. RSC rejects the flag with
+    # doNotProtect (even an explicit false; Cloud Direct NAS is an exception),
+    # so it is left out there.
     if assign_type != "doNotProtect":
-        input_payload["shouldApplyToExistingSnapshots"] = bool(should_apply_to_existing_snapshots)
+        input_payload["shouldApplyToExistingSnapshots"] = should_apply_to_existing_snapshots
     if user_note:
         input_payload["userNote"] = user_note
 
