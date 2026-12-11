@@ -32,6 +32,9 @@ Configuration (environment):
                                    or https://login.microsoftonline.com/<tenant>/v2.0
     RUBRIK_MCP_OIDC_CLIENT_ID      Client ID of the app for this server in the provider
     RUBRIK_MCP_OIDC_CLIENT_SECRET  Its client secret
+    RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE
+                                   File that holds the client secret (for example a
+                                   mounted secret). Use instead of the variable above.
     RUBRIK_MCP_OIDC_SCOPES         Scopes to request. Default "openid profile email".
                                    Okta needs "groups" added to send group names.
     RUBRIK_MCP_OIDC_GROUPS_CLAIM   ID token claim that holds groups. Default "groups".
@@ -70,7 +73,8 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 
 from rubrik.http_auth import (
     AuthConfigError, ClientRegistry, OAuthError, XaaConfig,
-    _check_url, _scope_list, _split, check_redirect_uri, mint_access_token, scopes_from_groups,
+    _check_key_file_mode, _check_url, _scope_list, _split, check_redirect_uri, mint_access_token,
+    scopes_from_groups,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,6 +91,31 @@ def _now() -> int:
 
 def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _read_oidc_client_secret(env) -> str:
+    """The OIDC client secret, from RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE or the variable.
+
+    A file (for example a mounted Kubernetes secret) keeps the secret out of the
+    process environment and the container definition. Setting both is an error,
+    so it is always clear which secret the server uses.
+    """
+    from pathlib import Path
+    value = (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET") or "").strip()
+    file_name = (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE") or "").strip()
+    if not file_name:
+        return value
+    if value:
+        raise AuthConfigError(
+            "set RUBRIK_MCP_OIDC_CLIENT_SECRET or RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE, not both")
+    path = Path(file_name).expanduser()
+    if not path.is_file():
+        raise AuthConfigError(f"OIDC client secret file {path} does not exist")
+    _check_key_file_mode(path)
+    secret = path.read_text().strip()
+    if not secret:
+        raise AuthConfigError(f"OIDC client secret file {path} is empty")
+    return secret
 
 
 @dataclass(frozen=True)
@@ -109,9 +138,10 @@ class OidcConfig:
         if not issuer:
             return None
         client_id = (env.get("RUBRIK_MCP_OIDC_CLIENT_ID") or "").strip()
-        client_secret = (env.get("RUBRIK_MCP_OIDC_CLIENT_SECRET") or "").strip()
+        client_secret = _read_oidc_client_secret(env)
         missing = [n for n, v in (("RUBRIK_MCP_OIDC_CLIENT_ID", client_id),
-                                  ("RUBRIK_MCP_OIDC_CLIENT_SECRET", client_secret)) if not v]
+                                  ("RUBRIK_MCP_OIDC_CLIENT_SECRET or RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE",
+                                   client_secret)) if not v]
         if missing:
             raise AuthConfigError(f"OIDC sign-in needs: {', '.join(missing)}")
         _check_url("RUBRIK_MCP_OIDC_ISSUER", issuer)

@@ -139,7 +139,9 @@ cannot work. For example:
 
 The error message names the setting to fix.
 
-4. Continue with the guide for your path.
+4. Store every secret as a mounted file, not as an environment variable. See [Secrets](http-secrets.md) for the list of secrets and how to rotate them.
+
+5. Continue with the guide for your path.
 
 ## Part C: Connect an AI client and check the setup (all paths)
 

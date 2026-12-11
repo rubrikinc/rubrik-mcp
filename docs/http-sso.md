@@ -45,7 +45,8 @@ it with no extra setup.
    |----------|----------|--------------|
    | `RUBRIK_MCP_OIDC_ISSUER` | yes | Your identity provider's issuer, for example `https://example.okta.com` or `https://login.microsoftonline.com/<tenant>/v2.0`. The server finds the provider's sign-in and key endpoints from it. |
    | `RUBRIK_MCP_OIDC_CLIENT_ID` | yes | The client ID of the app from step 3. |
-   | `RUBRIK_MCP_OIDC_CLIENT_SECRET` | yes | Its client secret. Keep it in your secret store. |
+   | `RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE` | yes, or the next row | Path to a file that holds the client secret, for example a mounted secret. Recommended: it keeps the secret out of the process environment. See [Secrets](http-secrets.md). |
+   | `RUBRIK_MCP_OIDC_CLIENT_SECRET` | yes, or the row above | The client secret itself. Use only one of the two settings. |
    | `RUBRIK_MCP_OIDC_SCOPES` | no | The scopes that the server asks your identity provider for. Default `openid profile email`. For Okta, add `groups`. |
    | `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | The ID token claim that holds groups. Default `groups`. |
    | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. On Entra ID, use group object IDs. |

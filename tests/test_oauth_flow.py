@@ -453,3 +453,36 @@ def test_oidc_config_validation():
                                           "RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS": "admins"})
     assert cfg.scopes[0] == "openid" and cfg.session_hours == 8 and not cfg.dcr_enabled
     assert cfg.scopes_for(["admins"]) == {"rsc.read", "rsc.workflows.admin"}
+
+
+def _oidc_env(**extra):
+    return {"RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "app", **extra}
+
+
+def test_oidc_client_secret_from_file(tmp_path):
+    f = tmp_path / "oidc-secret"
+    f.write_text("from-file\n")
+    f.chmod(0o600)
+    cfg = oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(f)))
+    assert cfg.client_secret == "from-file"
+
+
+def test_oidc_client_secret_file_errors(tmp_path):
+    f = tmp_path / "oidc-secret"
+    f.write_text("s")
+    f.chmod(0o600)
+    with pytest.raises(http_auth.AuthConfigError, match="not both"):
+        oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET="v",
+                                                 RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(f)))
+    with pytest.raises(http_auth.AuthConfigError, match="does not exist"):
+        oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(tmp_path / "nope")))
+    f.write_text("  \n")
+    with pytest.raises(http_auth.AuthConfigError, match="is empty"):
+        oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(f)))
+    f.write_text("s")
+    f.chmod(0o644)
+    with pytest.raises(http_auth.AuthConfigError, match="chmod 600"):
+        oauth_flow.OidcConfig.from_env(_oidc_env(RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE=str(f)))
+    with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE"):
+        oauth_flow.OidcConfig.from_env(_oidc_env())
+
