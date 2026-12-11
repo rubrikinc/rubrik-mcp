@@ -89,9 +89,11 @@ You need:
 2. Optional: create a second service account with a read-only role. Download
    its file too.
 
-   *This does:* the server uses this account for every user who does not have
-   `rsc.write`. *Why:* RSC itself then refuses writes from those users, even if
-   a setting at the MCP server is wrong.
+   *This does:* the server uses this account for every read, for every user.
+   Only the write tools use the main account. *Why:* RSC itself then refuses
+   any write that is attempted through a read, even if a setting at the MCP
+   server is wrong. Some RSC operations change state even though they are
+   queries, and this account blocks them.
 
 > **Tip:** to keep groups of users apart (for example by region), run one
 > server for each group. Give each server its own service account, with an RSC

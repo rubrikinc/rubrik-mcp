@@ -109,18 +109,33 @@ def test_workflow_step_write_needs_scope(caller):
             fn()
 
 
-def test_read_only_caller_uses_read_service_account(monkeypatch, caller):
+def test_reads_use_read_service_account_for_every_caller(monkeypatch, caller):
+    # Least privilege per operation: a caller with rsc.write still reads with
+    # the read-only account, so RSC refuses write-as-query operations.
     monkeypatch.setenv("RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE", "/secrets/read.json")
     caller("rsc.read")
-    assert server._service_account_for_caller() == "/secrets/read.json"
+    assert server._service_account_for(write=False) == "/secrets/read.json"
     caller("rsc.read", "rsc.write")
-    assert server._service_account_for_caller() is None
+    assert server._service_account_for(write=False) == "/secrets/read.json"
+    assert server._service_account_for(write=True) is None
 
 
 def test_no_read_service_account_configured(monkeypatch, caller):
     monkeypatch.delenv("RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE", raising=False)
-    caller("rsc.read")
-    assert server._service_account_for_caller() is None
+    caller("rsc.read", "rsc.write")
+    assert server._service_account_for(write=False) is None
+    assert server._service_account_for(write=True) is None
+
+
+def test_only_write_tools_ask_for_the_main_credential():
+    import inspect
+    import re
+    src = inspect.getsource(server)
+    writers = set()
+    for m in re.finditer(r"\ndef (\w+)\(.*?(?=\ndef |\Z)", src, re.S):
+        if "_mcp_rsc_client(write=True)" in m.group(0):
+            writers.add(m.group(1))
+    assert writers == set(server.policy.WRITE_TOOL_NAMES)
 
 
 def test_execute_operation_logs_fields_and_blocked_mutation(audit, caller, monkeypatch):

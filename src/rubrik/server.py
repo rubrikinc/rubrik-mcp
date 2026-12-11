@@ -456,25 +456,31 @@ def _credentials_error_message(exc: Exception) -> str:
     return f"RSC credentials could not be loaded: {_credentials_reason(exc)}. " + _CREDENTIAL_SETUP_HINT
 
 
-def _service_account_for_caller() -> str | None:
-    """Over HTTP, a caller without rsc.write uses the read-only service account
-    when one is configured, so RSC itself refuses writes even if a scope check
-    in this server were bypassed. None means the default credential."""
-    token = get_access_token()
-    if token is None or "rsc.write" in token.scopes:
+def _service_account_for(write: bool) -> str | None:
+    """The credential file for one RSC call. None means the default credential.
+
+    Least privilege per operation, not per caller: every read (raw queries,
+    the read helper tools, workflow read steps) uses the read-only service
+    account when one is configured, whatever the caller's scope. Only the
+    curated write tools use the main credential. So RSC itself refuses
+    state-changing operations that sit on the Query root, even for a caller
+    who has rsc.write, and even with writes turned off in the policy.
+    """
+    if write:
         return None
     read_sa = os.environ.get("RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE")
     return os.path.expanduser(read_sa) if read_sa else None
 
 
-def _mcp_rsc_client() -> RSCClient:
+def _mcp_rsc_client(write: bool = False) -> RSCClient:
     """Construct an RSCClient that identifies this MCP (and its client app) to RSC.
 
+    Pass write=True only from the curated write tools; everything else reads.
     Raises ToolError with setup guidance when credentials are missing or cannot
     be loaded, so the agent can tell the user how to connect.
     """
     client_app = _mcp_client_app()
-    sa_file = _service_account_for_caller()
+    sa_file = _service_account_for(write)
     kwargs: dict[str, Any] = {"product": _MCP_PRODUCT, "product_version": _mcp_version()}
     if sa_file:
         kwargs["service_account_file"] = sa_file
@@ -1535,7 +1541,7 @@ def rsc_take_on_demand_snapshot(
             Db2Database.
         For other types use rsc_execute_operation directly.
     """
-    client = _mcp_rsc_client()
+    client = _mcp_rsc_client(write=True)
 
     if object_type in _CLOUD_NATIVE_TYPES:
         mutation = (
@@ -1662,7 +1668,7 @@ def rsc_onboard_host(
         For PHYSICAL_ASYNC: addMssqlHost reply (output.items list).
         For VSPHERE_VM and NUTANIX_VM: RequestSuccess ({success: bool}).
     """
-    client = _mcp_rsc_client()
+    client = _mcp_rsc_client(write=True)
 
     if host_type in ("PHYSICAL", "PHYSICAL_ASYNC"):
         if not cluster_uuid:
@@ -1867,7 +1873,7 @@ def rsc_assign_sla(
     if user_note:
         input_payload["userNote"] = user_note
 
-    client = _mcp_rsc_client()
+    client = _mcp_rsc_client(write=True)
     mutation = (
         "mutation AssignSla($input: AssignSlaInput!) { "
         "assignSla(input: $input) { success } }"

@@ -106,6 +106,14 @@ WRITE_TOOL_NAMES = (
     "rsc_onboard_host",
 )
 
+# RSC operations on the Query root that change state (they mint credentials or
+# start recovery jobs) and that have a mutation twin. Denied by default.
+KNOWN_WRITE_AS_QUERY_OPERATIONS = (
+    "oauthCodesForEdgeReg",
+    "recoverDb2DatabaseToPointInTime",
+    "recoverDb2DatabaseToEndOfBackup",
+)
+
 _SEED_COMMENT = (
     "Rubrik MCP gating policy. Complements RSC RBAC (bounds what the MCP will do, "
     "not what the service account can do). Writes are DISABLED by default: set "
@@ -127,7 +135,10 @@ _DEFAULT_POLICY: dict[str, Any] = {
     "queries": {
         "allow_by_default": True,
         "allowed": [],
-        "denied": [],
+        # Query-root operations that change state; each has a mutation twin, so
+        # nothing legitimate needs the query form. The read-only service
+        # account is the stronger control; this list covers servers without one.
+        "denied": list(KNOWN_WRITE_AS_QUERY_OPERATIONS),
     },
     "cross_mcp_egress": {
         "allowed": [],

@@ -127,7 +127,11 @@ This is the template seeded on first run — every write tool is listed so you c
     "rsc_assign_sla": true,
     "rsc_onboard_host": true
   },
-  "queries": { "allow_by_default": true, "allowed": [], "denied": [] },
+  "queries": {
+    "allow_by_default": true,
+    "allowed": [],
+    "denied": ["oauthCodesForEdgeReg", "recoverDb2DatabaseToPointInTime", "recoverDb2DatabaseToEndOfBackup"]
+  },
   "cross_mcp_egress": { "allowed": [] },
   "assign_sla": {
     "allow_retroactive_retention": false,
@@ -144,7 +148,7 @@ Note that the per-tool entries are `true` while `writes_enabled` is `false`: the
 | :-- | :-- |
 | `writes_enabled` | Master switch, **default `false`**. While `false`, all write tools are hidden from the agent regardless of `write_tools`. |
 | `write_tools.<name>` | Per-tool on/off, applied only when `writes_enabled` is `true` (omitted = enabled). |
-| `queries.denied` | Read operation names to block, e.g. `"o365Teams"`. |
+| `queries.denied` | Read operation names to block, e.g. `"o365Teams"`. The default lists three RSC operations that sit on the Query root but change state (they issue registration credentials or start recovery jobs); each has a mutation form, so nothing legitimate needs the query form. An existing policy file keeps its own list. |
 | `queries.allow_by_default` / `allowed` | Set `false` + list `allowed` for strict allowlist mode. |
 | `cross_mcp_egress.allowed` | Allowlist of non-Rubrik MCP destinations a workflow may send data to. Empty = none. |
 | `assign_sla.allow_retroactive_retention` | Lets `rsc_assign_sla` apply the new SLA Domain's retention to **existing** snapshots. A shorter SLA then expires older snapshots earlier. **Default `false`.** |

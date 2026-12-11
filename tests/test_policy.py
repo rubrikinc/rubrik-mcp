@@ -641,6 +641,21 @@ def test_rsc_save_workflow_is_marked_destructive():
     assert tool.annotations.destructiveHint is True
 
 
+def test_known_write_as_query_operations_are_denied_by_default():
+    p = policy.Policy(policy.default_data())
+    for op in policy.KNOWN_WRITE_AS_QUERY_OPERATIONS:
+        assert p.query_allowed(op) is False, op
+    assert p.query_allowed("slaDomains") is True
+
+
+def test_existing_policy_with_explicit_denied_list_is_unchanged(tmp_path):
+    # An operator's own denied list wins; the new defaults do not get merged in.
+    path = tmp_path / "mcp-policy.json"
+    path.write_text(json.dumps({"queries": {"allow_by_default": True, "allowed": [], "denied": []}}))
+    p = policy.load(path)
+    assert p.query_allowed("oauthCodesForEdgeReg") is True
+
+
 def test_assign_sla_risky_modes_are_off_by_default():
     p = policy.Policy(policy.default_data())
     assert p.assign_sla_allows("allow_retroactive_retention") is False
