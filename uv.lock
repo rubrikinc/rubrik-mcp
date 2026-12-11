@@ -1081,7 +1081,7 @@ wheels = [
 
 [[package]]
 name = "rsc-client"
-version = "1.10.20261130"
+version = "1.11.20261130"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -1090,9 +1090,9 @@ dependencies = [
     { name = "sgqlc" },
     { name = "snowballstemmer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/be/1b/54779dad4a0f944932c4f277c4bbd788302a38d686b7b5d86647d8acd720/rsc_client-1.10.20261130.tar.gz", hash = "sha256:ca4769a005f6a1cb7cffde8ce4ebfcaa49e88fd87d51abf04ddb46da9f01c043", size = 10465848, upload-time = "2026-12-09T21:40:09.282Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/17/86/f91a40662a82bb43fdcdef063c9c01c33027ea7e1beacce0f265dcbd3408/rsc_client-1.11.20261130.tar.gz", hash = "sha256:f4740b0ff135de45305b4eb7157075356e97313eea9485aa25dfdfde7846128e", size = 10467878, upload-time = "2026-12-11T22:41:19.895Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/30/61/85246f2f048aefd0ba2cd8dd73969aa04b7c5b9317a552ebaa5282fae641/rsc_client-1.10.20261130-py3-none-any.whl", hash = "sha256:3d61098d15746fdc6dfbf49b98ba9169a7e1bbf132ef92bb3cc668d581949bc7", size = 3173281, upload-time = "2026-12-09T21:40:07.165Z" },
+    { url = "https://files.pythonhosted.org/packages/31/61/df20e9d58897b702ec6f4dd53b258486477ac8950bee71f298b31fdb522c/rsc_client-1.11.20261130-py3-none-any.whl", hash = "sha256:7733ab2f21d67908bfd690309cbda35f00290b0c2fe4e65251df244db98c2909", size = 3173935, upload-time = "2026-12-11T22:41:18.091Z" },
 ]
 
 [[package]]
@@ -1111,7 +1111,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "mcp", extras = ["cli"], specifier = "==1.30.0" },
-    { name = "rsc-client", specifier = "==1.10.20261130" },
+    { name = "rsc-client", specifier = "==1.11.20261130" },
 ]
 
 [package.metadata.requires-dev]
