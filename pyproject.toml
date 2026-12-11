@@ -33,7 +33,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp[cli]==1.30.0",
-    "rsc-client==1.10.20261116",
+    "rsc-client==1.11.20261130",
 ]
 
 # A dependency group, not an extra: groups are never written to the published

@@ -63,7 +63,7 @@ Raw GraphQL execution is read-only. If you ask for a write operation not covered
 | `rsc_take_on_demand_snapshot` | Trigger a backup for a workload and return the job ID |
 | `rsc_wait_for_job` | Poll a job until completion |
 | `rsc_onboard_host` | Register a physical or virtual host |
-| `rsc_assign_sla` | Assign, unassign, or set do-not-protect on workloads |
+| `rsc_assign_sla` | Assign, unassign, or set do-not-protect on workloads. When assigning or unassigning, the agent must ask whether the change also applies to existing snapshots. |
 
 **Workflow management:** service account or personal access token required
 
@@ -102,7 +102,7 @@ For Claude Desktop:
 
 ### Install manually
 
-**Using uvx (recommended):** there is nothing to install separately. `uvx rubrik-mcp` downloads the package from PyPI into a cached, isolated environment and runs it. Use it directly as the command in your client configuration below. To pin a specific release, use `rubrik-mcp@<version>`, for example `uvx rubrik-mcp@0.12.20261116`.
+**Using uvx (recommended):** there is nothing to install separately. `uvx rubrik-mcp` downloads the package from PyPI into a cached, isolated environment and runs it. Use it directly as the command in your client configuration below. To pin a specific release, use `rubrik-mcp@<version>`, for example `uvx rubrik-mcp@0.13.20261130`.
 
 **Using pip:**
 

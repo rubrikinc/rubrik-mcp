@@ -133,6 +133,10 @@ def _attach_admin_pat_warning(result: Any) -> Any:
     }
 
 
+class PolicyDenied(PermissionError):
+    """Raised when the operator's gating policy turns off a mode of a tool."""
+
+
 def audit_tool(func):
     """Decorator that records per-invocation timing and status to the audit log."""
     def _emit(name: str, status: str, start: float) -> None:
@@ -151,8 +155,8 @@ def audit_tool(func):
             status = "ok"
             try:
                 return _attach_admin_pat_warning(await func(*args, **kwargs))
-            except Exception:
-                status = "error"
+            except Exception as exc:
+                status = "denied" if isinstance(exc, PolicyDenied) else "error"
                 raise
             finally:
                 _emit(func.__name__, status, start)
@@ -164,8 +168,8 @@ def audit_tool(func):
             status = "ok"
             try:
                 return _attach_admin_pat_warning(func(*args, **kwargs))
-            except Exception:
-                status = "error"
+            except Exception as exc:
+                status = "denied" if isinstance(exc, PolicyDenied) else "error"
                 raise
             finally:
                 _emit(func.__name__, status, start)
@@ -1597,12 +1601,15 @@ def rsc_onboard_host(
     )
 
 
+_ASSIGN_SLA_TYPES = ("protectWithSlaId", "doNotProtect", "noAssignment")
+
+
 def rsc_assign_sla(
     object_ids: list[str],
     sla_id: str | None = None,
     assign_type: str = "protectWithSlaId",
     applicable_workload_type: str | None = None,
-    should_apply_to_existing_snapshots: bool = False,
+    should_apply_to_existing_snapshots: bool | None = None,
     user_note: str | None = None,
 ) -> dict:
     """Assign an SLA Domain to one or more workloads.
@@ -1627,23 +1634,88 @@ def rsc_assign_sla(
         assign_type: One of:
             * protectWithSlaId (default) - assign the SLA Domain at sla_id
             * doNotProtect - explicitly exclude the workloads from protection
+              (stops new backups; existing snapshots are kept). Blocked by
+              the server's policy unless an operator turned on
+              assign_sla.allow_do_not_protect.
             * noAssignment - unassign any current SLA, leave unprotected
         applicable_workload_type: For objects that span multiple workload
             hierarchies (e.g. an AWS account holds both EC2 and RDS), the
             workload type to scope the assignment to. Use AllSubHierarchyType
             or omit to apply to all sub-types.
-        should_apply_to_existing_snapshots: Whether to retroactively apply the
-            new SLA's retention rules to existing snapshots. Defaults to False.
+        should_apply_to_existing_snapshots: REQUIRED for protectWithSlaId and
+            noAssignment; ask the user, do not choose for them. True applies
+            the new SLA's retention to existing snapshots: an SLA with shorter
+            retention expires older snapshots earlier, a longer one keeps them
+            longer. False leaves existing snapshots on their current retention.
+            (The RSC web UI shows this as a toggle that starts at True.)
+            True is blocked by the server's policy unless an operator turned
+            on assign_sla.allow_retroactive_retention.
+            Omit it for doNotProtect, which keeps existing snapshots.
         user_note: Optional free-form note recorded in the SLA audit trail.
 
     Returns:
         SlaAssignResult ({success: bool}).
     """
+    # 1. Argument checks, before any policy check, so a malformed call gets the
+    #    real reason and never a policy message.
+    if assign_type not in _ASSIGN_SLA_TYPES:
+        raise ValueError(
+            f"assign_type must be one of {', '.join(_ASSIGN_SLA_TYPES)} (got {assign_type!r})."
+        )
+    # Workflow steps call this function directly, without pydantic's coercion,
+    # so a workflow can pass "false" or 0. Accept only real booleans: a string
+    # "false" is truthy and would otherwise apply retention to existing snapshots.
+    if should_apply_to_existing_snapshots is not None and not isinstance(should_apply_to_existing_snapshots, bool):
+        raise ValueError(
+            "should_apply_to_existing_snapshots must be true or false (a JSON boolean), not "
+            f"{should_apply_to_existing_snapshots!r} ({type(should_apply_to_existing_snapshots).__name__})."
+        )
     if assign_type == "protectWithSlaId" and not sla_id:
         raise ValueError(
             "sla_id is required when assign_type='protectWithSlaId'. "
             "Discover SLA Domain IDs via the slaDomains query "
             "(use rsc_get_sla_domains or rsc_execute_operation)."
+        )
+    pol = _get_policy()
+    if assign_type == "doNotProtect":
+        if should_apply_to_existing_snapshots is True:
+            raise ValueError(
+                "should_apply_to_existing_snapshots cannot be used with assign_type='doNotProtect'; "
+                "RSC rejects the combination. Existing snapshots are kept when protection stops."
+            )
+    elif should_apply_to_existing_snapshots is None:
+        # No default on purpose: the choice changes existing snapshots in either
+        # direction, and an omitted flag means different things by workload type.
+        if not pol.assign_sla_allows("allow_retroactive_retention"):
+            raise ValueError(
+                "should_apply_to_existing_snapshots is required. This server's MCP policy does not "
+                "allow applying an SLA Domain's retention to existing snapshots, so the only "
+                "accepted value is false: existing snapshots keep their current retention. Tell "
+                "the user this, then call again with false if they still want the change."
+            )
+        raise ValueError(
+            "should_apply_to_existing_snapshots is required. Ask the user whether the new SLA "
+            "Domain's retention should also apply to the workloads' existing snapshots: yes means "
+            "a shorter retention expires older snapshots earlier and a longer one keeps them "
+            "longer; no leaves existing snapshots on their current retention. Then call again "
+            "with true or false."
+        )
+
+    # 2. Policy checks, only for well-formed calls.
+    blocked = []
+    if should_apply_to_existing_snapshots is True and not pol.assign_sla_allows("allow_retroactive_retention"):
+        blocked.append(("applying the SLA's retention to existing snapshots",
+                        "assign_sla.allow_retroactive_retention"))
+    if assign_type == "doNotProtect" and not pol.assign_sla_allows("allow_do_not_protect"):
+        blocked.append(("doNotProtect (stopping new backups)", "assign_sla.allow_do_not_protect"))
+    if blocked:
+        what = " and ".join(b[0] for b in blocked)
+        keys = " and ".join(b[1] for b in blocked)
+        raise PolicyDenied(
+            f"{what} is turned off by the MCP gating policy on this server ({policy.policy_path()}). "
+            f"Do not retry. Tell the user that an operator can allow it by setting {keys} to true "
+            "in that file. Do not offer to edit the policy file, and do not modify it yourself. "
+            "Assigning an SLA without these options is still allowed."
         )
 
     input_payload: dict[str, Any] = {
@@ -1654,8 +1726,14 @@ def rsc_assign_sla(
         input_payload["slaOptionalId"] = sla_id
     if applicable_workload_type:
         input_payload["applicableWorkloadType"] = applicable_workload_type
-    if should_apply_to_existing_snapshots:
-        input_payload["shouldApplyToExistingSnapshots"] = True
+    # Always send the caller's choice explicitly. If the flag is omitted, RSC
+    # leaves it to the cluster's default for CDM workloads and treats it as
+    # false for other workloads, so leaving it out would make the same call
+    # behave differently by workload type. RSC rejects the flag with
+    # doNotProtect (even an explicit false; Cloud Direct NAS is an exception),
+    # so it is left out there.
+    if assign_type != "doNotProtect":
+        input_payload["shouldApplyToExistingSnapshots"] = should_apply_to_existing_snapshots
     if user_note:
         input_payload["userNote"] = user_note
 
@@ -2243,6 +2321,27 @@ _WRITE_TOOLS: dict[str, Any] = {
 }
 
 
+# MCP annotations per write tool. Clients use them to decide when to ask the
+# user, and gateways to decide what is safe to retry.
+#   rsc_assign_sla: destructive. doNotProtect stops new backups, and applying a
+#     shorter SLA to existing snapshots expires them earlier.
+#   rsc_take_on_demand_snapshot: additive but NOT idempotent; each call starts a
+#     new backup job, so a retry makes another snapshot.
+#   rsc_onboard_host: additive; not claimed idempotent (repeat behavior unverified).
+# All three reach systems outside RSC (clusters, vCenter, hosts): openWorldHint.
+_WRITE_TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
+    "rsc_assign_sla": ToolAnnotations(
+        readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
+    "rsc_take_on_demand_snapshot": ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+    "rsc_onboard_host": ToolAnnotations(
+        readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+}
+# Every write tool must have an explicit entry; a new write tool without one
+# fails here at import instead of silently getting a guessed annotation.
+assert set(_WRITE_TOOL_ANNOTATIONS) == set(policy.WRITE_TOOL_NAMES), "annotate every write tool"
+
+
 def _register_write_tools() -> None:
     """Register only the write tools the policy enables. Enabled tools become
     both MCP-visible and dispatchable by the workflow engine; disabled tools are
@@ -2252,7 +2351,7 @@ def _register_write_tools() -> None:
     for name, fn in _WRITE_TOOLS.items():
         if pol.write_tool_enabled(name):
             audited = audit_tool(fn)
-            mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))(audited)
+            mcp.tool(annotations=_WRITE_TOOL_ANNOTATIONS[name])(audited)
             _TOOL_REGISTRY[name] = fn
         else:
             disabled.append(name)
