@@ -2978,6 +2978,14 @@ def _configure_http(args) -> None:
             print(f"[rubrik] HTTP auth: OIDC sign-in with {oidc_cfg.issuer}; MCP OAuth enabled "
                   f"(sign-in lasts {oidc_cfg.session_hours}h; dynamic registration "
                   f"{'on' if oidc_cfg.dcr_enabled else 'off'})", file=sys.stderr, flush=True)
+        from urllib.parse import urlparse as _urlparse
+        if _urlparse(cfg.issuer).path:
+            # The Okta catalog app builds the issuer as https://<host name>, and
+            # Okta compares it byte for byte with the ID-JAG audience.
+            print(f"[rubrik] WARNING: RUBRIK_MCP_ISSUER ({cfg.issuer}) has a path or a trailing slash. "
+                  "The Okta catalog app builds the issuer as https://<host name>, so Okta ID-JAGs and "
+                  "sign-in will not match. Use https://<host name> unless you know you need a path.",
+                  file=sys.stderr, flush=True)
         print(f"[rubrik] HTTP auth: issuer {cfg.issuer}; XAA trusts ID-JAGs from "
               f"{', '.join(cfg.trusted_issuers) or '(none)'}",
               file=sys.stderr, flush=True)

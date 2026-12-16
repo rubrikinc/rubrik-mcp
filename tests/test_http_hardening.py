@@ -237,3 +237,12 @@ def test_audit_event_carries_client_ip():
     finally:
         http_auth._client_ip.reset(token)
     assert records[0]["client_ip"] == "203.0.113.7" and "detail" not in records[0]
+
+
+@pytest.mark.parametrize("issuer,warns", [("https://mcp.example.com", False),
+                                          ("https://mcp.example.com/", True),
+                                          ("https://mcp.example.com/rubrik", True)])
+def test_issuer_with_path_warns(http_env, monkeypatch, capsys, issuer, warns):
+    monkeypatch.setenv("RUBRIK_MCP_ISSUER", issuer)
+    _configure()
+    assert ("has a path or a trailing slash" in capsys.readouterr().err) is warns

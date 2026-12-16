@@ -20,14 +20,39 @@ it with no extra setup.
 
 2. Set up the [token signing key](http-signing-key.md).
 
-3. In your identity provider, create an OIDC web app for Rubrik MCP.
+3. Create the app for Rubrik MCP in your identity provider.
 
    *Why:* the server signs users in through this app.
 
-4. Set the app's sign-in redirect URI to `<issuer>/callback`, and set its
-   initiate login URI to `<issuer>/login`.
+   **Okta:** use the **Rubrik MCP** app from the Okta Integration Network
+   (OIN) catalog.
 
-   *This does:* sends users back to the server after sign-in.
+   1. Set `RUBRIK_MCP_ISSUER` on the server to `https://<host name>`, for
+      example `https://mcp.example.com`, with no path and no trailing slash.
+   2. In the Okta Admin Console, go to **Applications > Applications > Browse
+      App Catalog**. Find **Rubrik MCP**, and click **Add Integration**.
+   3. In **Rubrik MCP server host name**, enter your host name, for example
+      `mcp.example.com`. Do not enter `https://` or a path. Save the app.
+
+      *This does:* Okta sets the sign-in redirect URI to
+      `https://<host name>/callback` and the initiate login URI to
+      `https://<host name>/login`. *Why:* every customer runs a separate
+      server, so the app needs to know which one is yours.
+   4. On the app's **Sign On** tab, copy the client ID and the client secret.
+      Use them in step 7.
+
+   If you also use [Okta XAA](http-okta-xaa.md), use the same app for both.
+
+   **Entra ID and other OIDC providers:** create an OIDC web app. Set its
+   sign-in redirect URI to `<issuer>/callback`, and its initiate login URI to
+   `<issuer>/login`, where `<issuer>` is the value of `RUBRIK_MCP_ISSUER`.
+
+4. Write down your identity provider's issuer URL. For Okta, this is your org
+   URL, for example `https://example.okta.com`. For Entra ID, it is
+   `https://login.microsoftonline.com/<tenant>/v2.0`.
+
+   *This does:* gives the server the address where it finds the provider's
+   sign-in and key endpoints (step 7).
 
 5. Configure the app to send the user's groups in the ID token. In Okta, add
    the `groups` scope. Entra ID sends group object IDs, not group names.
@@ -45,7 +70,7 @@ it with no extra setup.
    | Variable | Required | What it does |
    |----------|----------|--------------|
    | `RUBRIK_MCP_OIDC_ISSUER` | yes | Your identity provider's issuer, for example `https://example.okta.com` or `https://login.microsoftonline.com/<tenant>/v2.0`. The server finds the provider's sign-in and key endpoints from it. |
-   | `RUBRIK_MCP_OIDC_CLIENT_ID` | yes | The client ID of the app from step 3. |
+   | `RUBRIK_MCP_OIDC_CLIENT_ID` | yes | The client ID of the app from step 3. For the Okta catalog app, it is on the app's **Sign On** tab. |
    | `RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE` | yes | Path to a file that holds the client secret, for example a mounted secret. The server does not accept the secret from an environment variable. See [Secrets](http-secrets.md). |
    | `RUBRIK_MCP_OIDC_SCOPES` | no | The scopes that the server asks your identity provider for. Default `openid profile email`. For Okta, add `groups`. |
    | `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | The ID token claim that holds groups. Default `groups`. |
@@ -80,7 +105,7 @@ it with no extra setup.
 
 | Problem | Cause | Fix |
 |---------|-------|-----|
-| The identity provider says the redirect URI is wrong | The app's redirect URI is not `<issuer>/callback` | Set it to `<issuer>/callback`, with the exact issuer value. |
+| The identity provider says the redirect URI is wrong | Okta: the host name in the catalog app differs from the host in `RUBRIK_MCP_ISSUER`. Other providers: the app's redirect URI is not `<issuer>/callback`. | Okta: make `RUBRIK_MCP_ISSUER` exactly `https://<host name>`, with the same host name as in the Okta app. Other providers: set the redirect URI to `<issuer>/callback`. |
 | Users get random 401 errors behind a load balancer | Sign-in state is on another replica, or replicas have different signing keys | Use one replica or sticky sessions. Share one [signing key](http-signing-key.md). |
 | All users must sign in again after a restart | Sign-in state is in memory, or the server made a new key | Expected for sign-in state. Mount a fixed [signing key](http-signing-key.md). |
 | Group settings have no effect | The ID token has no groups, or Entra ID sends object IDs | Add the `groups` scope (Okta). Use object IDs (Entra ID). |

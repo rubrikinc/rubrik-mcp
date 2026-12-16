@@ -77,8 +77,10 @@ You need:
    connect to the server over TLS.
 
 > **Warning:** choose the host name with care. It becomes the server's issuer
-> URL. Okta does not let you change the issuer URL without a reset of the
-> connection.
+> URL, `https://<host name>`, with no path and no trailing slash. With Okta,
+> you enter the host name in the **Rubrik MCP** catalog app, and Okta builds
+> the issuer URL from it. To change the host name later, you must update the
+> Okta app and the server together.
 
 ## Part A: Prepare RSC (all paths)
 
