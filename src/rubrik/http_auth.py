@@ -68,6 +68,8 @@ State in the config dir (``$RUBRIK_MCP_CONFIG_DIR``):
 
     xaa-signing-key.pem       EC P-256 key that signs access tokens. Created on
                               first start, mode 0600. Replicas must share it.
+    xaa-replay.jsonl          IDs and expiry times of accepted ID-JAGs, so each
+                              is redeemed once, also after a restart. Mode 0600.
     xaa-clients.json          Clients allowed to redeem ID-JAGs. Manage with
                               ``rubrik-mcp-xaa add-client <client_id>``.
 """
@@ -133,6 +135,7 @@ _ACCESS_TOKEN_ALG = "ES256"
 _LEEWAY_SECONDS = 30  # access tokens we issue ourselves
 _SIGNING_KEY_FILE = "xaa-signing-key.pem"
 _CLIENTS_FILE = "xaa-clients.json"
+_REPLAY_FILE = "xaa-replay.jsonl"
 # Claude presents its Client ID Metadata Document URL as client_id, as a public
 # client (no secret). Enterprise Managed Auth does not allow DCR, so the client
 # must be known in advance.
@@ -562,24 +565,80 @@ class IssuerKeys:
 class ReplayCache:
     """Remembers ID-JAG jti values until they expire, so each is redeemed once.
 
-    In memory, so it protects one process only. Multiple replicas behind a load
-    balancer need a shared store (e.g. Redis) with the same interface.
+    With a path, every accepted (issuer, jti, expiry) is also appended to a
+    file (JSON lines, mode 0600) before the token is issued, and the file is
+    loaded at startup, so a restart does not reopen the replay window. The file
+    holds IDs and expiry times only, no secrets; expired entries are dropped
+    when the file is compacted. It protects one server process. Several
+    replicas behind a load balancer need a shared store with the same
+    interface; until then, one replica or sticky routing is required.
     """
 
-    def __init__(self):
+    def __init__(self, path: Path | None = None):
         import threading
         self._seen: dict[tuple[str, str], int] = {}
         self._lock = threading.Lock()
+        self._path = path
+        if path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        assert self._path is not None
+        now = int(time.time())
+        if self._path.exists():
+            _check_key_file_mode(self._path)
+            for line in self._path.read_text().splitlines():
+                try:
+                    e = json.loads(line)
+                    until = int(e["until"])
+                    if until > now:
+                        self._seen[(str(e["iss"]), str(e["jti"]))] = until
+                except (ValueError, KeyError, TypeError):
+                    continue  # a torn last line after a crash; skip it
+        self._compact()
+
+    def _compact(self) -> None:
+        """Rewrite the file with only the entries that have not expired."""
+        assert self._path is not None
+        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            for (iss, jti), until in self._seen.items():
+                f.write(json.dumps({"iss": iss, "jti": jti, "until": until}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self._path)
+
+    def _append(self, issuer: str, jti: str, until: int) -> None:
+        assert self._path is not None
+        fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps({"iss": issuer, "jti": jti, "until": until}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
     def check_and_remember(self, issuer: str, jti: str, exp: int) -> bool:
         now = int(time.time())
         with self._lock:
             if len(self._seen) > 1000:
                 self._seen = {k: v for k, v in self._seen.items() if v > now}
+                if self._path is not None:
+                    self._compact()
             key = (issuer, jti)
             if self._seen.get(key, 0) > now:
                 return False
-            self._seen[key] = exp + _MAX_SKEW
+            until = exp + _MAX_SKEW
+            if self._path is not None:
+                # Record before accepting: if the write fails, refuse the
+                # assertion rather than issue a token that a restart forgets.
+                try:
+                    self._append(issuer, jti, until)
+                except OSError as exc:
+                    logger.error("could not record ID-JAG in the replay file: %s", exc)
+                    raise OAuthError("temporarily_unavailable",
+                                     "the server could not record the assertion; try again", 503) from None
+            self._seen[key] = until
             return True
 
 

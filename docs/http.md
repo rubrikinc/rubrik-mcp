@@ -202,9 +202,12 @@ Do this part after you finish your path's guide.
    one year, or longer if your policy requires it. The server rotates the file
    at 10 MB and keeps three old files, so forward it before the oldest file is
    deleted.
-3. **Okta XAA: run one replica, or route each client to the same replica.**
-   The check that each Okta identity assertion is used only once is in the
-   memory of one replica (see [Limits](#limits-in-this-preview)).
+3. **Okta XAA: run one replica, or route each client to the same replica,
+   and keep the config folder on persistent storage.** The server records each
+   Okta identity assertion it accepts in `xaa-replay.jsonl` in the config
+   folder, so it refuses a second use of the same assertion, also after a
+   restart. The file is not shared between replicas (see
+   [Limits](#limits-in-this-preview)).
 4. **Decommission.** When you stop using a server, delete its service accounts
    in RSC, delete the OIDC app in your identity provider, and delete the
    signing key, the client registry and the config folder. Keep the audit log
@@ -228,11 +231,12 @@ Each path guide has its own troubleshooting table too.
 2. Quorum Authorization in RSC does not cover service account actions.
 3. The gating policy and saved workflows are shared by all users of one server.
 4. SSO sign-in state is in memory and is not shared between replicas.
-5. The check that each Okta identity assertion (ID-JAG) is used only once is in
-   the memory of one replica, and a restart clears it. A confidential client
-   also needs its client secret to use an assertion, and assertions expire
-   after a few minutes. Run one replica for XAA, or route each client to one
-   replica.
+5. The check that each Okta identity assertion (ID-JAG) is used only once
+   covers one replica. It survives a restart (`xaa-replay.jsonl`), but other
+   replicas do not see it. Assertions expire after a few minutes, and a
+   confidential client also needs its client secret to use one. Run one
+   replica for XAA, or route each client to one replica. A shared store for
+   several replicas is planned.
 6. To remove one user's access before the sign-in ends (default 8 hours),
    remove the user from the groups and set a shorter `RUBRIK_MCP_SESSION_HOURS`.
    The server has no command yet that ends one user's sessions. Replacing the

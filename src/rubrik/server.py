@@ -2942,8 +2942,11 @@ def _configure_http(args) -> None:
     else:
         cfg = http_auth.XaaConfig.from_env()
         key = http_auth.signing_key_for(cfg, allow_create=args.host in _LOOPBACK_HOSTS)
+        # The replay file keeps single-use ID-JAG checks across restarts.
+        replay = (http_auth.ReplayCache(policy.rubrik_dir() / http_auth._REPLAY_FILE)
+                  if cfg.trusted_issuers else None)
         authz = http_auth.XaaAuthorizationServer(
-            cfg, key, http_auth.ClientRegistry(), audit=audit_logger
+            cfg, key, http_auth.ClientRegistry(), audit=audit_logger, replay=replay
         )
         # Protected Resource Metadata points clients at the authorization server.
         # If this server issues no tokens itself, that is the external one.

@@ -246,3 +246,62 @@ def test_issuer_with_path_warns(http_env, monkeypatch, capsys, issuer, warns):
     monkeypatch.setenv("RUBRIK_MCP_ISSUER", issuer)
     _configure()
     assert ("has a path or a trailing slash" in capsys.readouterr().err) is warns
+
+
+# --- replay cache that survives a restart ---------------------------------------
+
+def test_replay_cache_survives_restart(tmp_path):
+    import time as _t
+    path = tmp_path / "xaa-replay.jsonl"
+    exp = int(_t.time()) + 300
+    first = http_auth.ReplayCache(path)
+    assert first.check_and_remember("https://acme.okta.com", "jti-1", exp)
+    assert not first.check_and_remember("https://acme.okta.com", "jti-1", exp)
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    # A new process (restart) still refuses the used assertion.
+    second = http_auth.ReplayCache(path)
+    assert not second.check_and_remember("https://acme.okta.com", "jti-1", exp)
+    assert second.check_and_remember("https://acme.okta.com", "jti-2", exp)
+
+
+def test_replay_file_drops_expired_and_skips_torn_lines(tmp_path):
+    import time as _t
+    now = int(_t.time())
+    path = tmp_path / "xaa-replay.jsonl"
+    path.write_text(json.dumps({"iss": "i", "jti": "old", "until": now - 10}) + "\n"
+                    + json.dumps({"iss": "i", "jti": "live", "until": now + 300}) + "\n"
+                    + '{"iss": "i", "jti": "tor')
+    path.chmod(0o600)
+    cache = http_auth.ReplayCache(path)
+    assert not cache.check_and_remember("i", "live", now + 100)
+    assert cache.check_and_remember("i", "old", now + 100)
+    # Compacted at load: only live entries remain, and the torn line is gone.
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    assert {e["jti"] for e in lines} == {"live", "old"}
+
+
+def test_replay_file_with_loose_mode_is_refused(tmp_path):
+    path = tmp_path / "xaa-replay.jsonl"
+    path.write_text("")
+    path.chmod(0o666)
+    with pytest.raises(http_auth.AuthConfigError):
+        http_auth.ReplayCache(path)
+
+
+def test_replay_write_failure_refuses_the_assertion(tmp_path, monkeypatch):
+    import time as _t
+    cache = http_auth.ReplayCache(tmp_path / "xaa-replay.jsonl")
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(cache, "_append", boom)
+    with pytest.raises(http_auth.OAuthError) as exc:
+        cache.check_and_remember("i", "j", int(_t.time()) + 300)
+    assert exc.value.status == 503
+    # Not remembered in memory either, so a retry after the disk recovers works.
+    monkeypatch.undo()
+    assert cache.check_and_remember("i", "j", int(_t.time()) + 300)
+
+
+def test_xaa_server_uses_the_replay_file(http_env):
+    _configure()
+    assert (http_env / "xaa-replay.jsonl").exists()
