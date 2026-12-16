@@ -96,7 +96,8 @@ def app(monkeypatch, tmp_path, idp_key):
     env = {"RUBRIK_MCP_CONFIG_DIR": str(tmp_path), "RUBRIK_MCP_ISSUER": ISSUER,
            "RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "mcp-app",
            "RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE": _secret_file(tmp_path),
-           "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers"}
+           "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers",
+           "RUBRIK_MCP_CIMD_ALLOWED_HOSTS": "client.example.com"}
     for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_DCR_ENABLED",
               "RUBRIK_MCP_OIDC_CLIENT_SECRET", "RUBRIK_MCP_READ_GROUPS"):
         monkeypatch.delenv(k, raising=False)
@@ -545,3 +546,33 @@ def test_oidc_client_secret_file_errors(tmp_path):
     with pytest.raises(http_auth.AuthConfigError, match="RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE"):
         oauth_flow.OidcConfig.from_env(_oidc_env())
 
+
+def test_cimd_host_not_allowed_is_refused_before_any_fetch(app):
+    fetched = []
+    app.interactive.cimd = oauth_flow.CimdResolver(fetch=lambda url: fetched.append(url) or _cimd_doc(url))
+    _, challenge = _pkce()
+    evil = "https://evil.example.net/oauth/metadata.json"
+    # Before sign-in: refused on the host alone, with no outbound fetch.
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge, client_id=evil)))
+    assert r.status_code == 400 and "not allowed" in r.text and fetched == []
+    # After sign-in too.
+    _sign_in(app)
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge, client_id=evil)))
+    assert r.status_code == 400 and fetched == []
+
+
+def test_cimd_off_without_allowed_hosts(app):
+    import dataclasses
+    app.interactive.oidc = dataclasses.replace(app.interactive.oidc, cimd_allowed_hosts=[])
+    _, challenge = _pkce()
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge)))
+    assert r.status_code == 400 and "RUBRIK_MCP_CIMD_ALLOWED_HOSTS" in r.text
+    md = app.client.get("/.well-known/oauth-authorization-server").json()
+    assert md["client_id_metadata_document_supported"] is False
+
+
+def test_consent_page_shows_publishing_host(app):
+    _, challenge = _pkce()
+    _sign_in(app)
+    r = app.client.get("/authorize?" + urlencode(_authorize_params(challenge)))
+    assert r.status_code == 200 and "Published by <strong>client.example.com</strong>" in r.text

@@ -24,7 +24,8 @@ in. Members of the configured groups also get ``rsc.write`` or
 (app assignment).
 
 Clients identify themselves in one of three ways: a Client ID Metadata
-Document (CIMD, the client ID is an https URL), a client an administrator
+Document (CIMD, the client ID is an https URL, accepted only from hosts in
+``RUBRIK_MCP_CIMD_ALLOWED_HOSTS``), a client an administrator
 registered with ``rubrik-mcp-xaa add-client --redirect-uri ...``, or dynamic
 client registration (DCR, off unless ``RUBRIK_MCP_DCR_ENABLED`` is true; it
 then needs an RFC 7591 initial access token).
@@ -47,6 +48,9 @@ Configuration (environment):
     RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS
                                    Groups whose members get rsc.workflows.admin
     RUBRIK_MCP_SESSION_HOURS       Sign-in lifetime for refresh tokens. Default 8.
+    RUBRIK_MCP_CIMD_ALLOWED_HOSTS  Hosts whose Client ID Metadata Documents the server
+                                   accepts, e.g. "claude.ai" (exact host names, space or
+                                   comma separated). Unset: CIMD clients are refused.
     RUBRIK_MCP_DCR_ENABLED         "true" to allow dynamic client registration.
     RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE
                                    File that holds the initial access token a client
@@ -145,6 +149,7 @@ class OidcConfig:
     dcr_enabled: bool = False
     read_groups: list[str] = field(default_factory=list)
     dcr_initial_access_token: str = ""
+    cimd_allowed_hosts: list[str] = field(default_factory=list)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "OidcConfig | None":
@@ -186,6 +191,7 @@ class OidcConfig:
             admin_groups=_split(env.get("RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS")),
             session_hours=hours, dcr_enabled=dcr_enabled,
             read_groups=_split(env.get("RUBRIK_MCP_READ_GROUPS")), dcr_initial_access_token=dcr_token,
+            cimd_allowed_hosts=[h.lower().rstrip(".") for h in _split(env.get("RUBRIK_MCP_CIMD_ALLOWED_HOSTS"))],
         )
 
     def scopes_for(self, groups: list[str]) -> set[str]:
@@ -463,15 +469,33 @@ class InteractiveAuth:
             "authorization_endpoint": f"{self._base}/authorize",
             "response_types_supported": ["code"],
             "code_challenge_methods_supported": ["S256"],
-            "client_id_metadata_document_supported": True,
+            "client_id_metadata_document_supported": bool(self.oidc.cimd_allowed_hosts),
             "authorization_response_iss_parameter_supported": True,
         }
         if self.oidc.dcr_enabled:
             fields["registration_endpoint"] = f"{self._base}/register"
         return fields
 
+    def _check_cimd_allowed(self, client_id: str) -> None:
+        """Accept a CIMD client only from a host the operator listed.
+
+        Anyone can publish a metadata document that copies a known client's
+        name but lists their own redirect URI. Without this list, the consent
+        page would be the only defence against that.
+        """
+        host = (urlparse(client_id).hostname or "").lower().rstrip(".")
+        if host and host in self.oidc.cimd_allowed_hosts:
+            return
+        self._log("cimd_client_refused", client_id=client_id[:300], host=host or None)
+        if not self.oidc.cimd_allowed_hosts:
+            raise OAuthError("invalid_client", "this server does not accept clients that identify with a metadata "
+                             "URL; ask your administrator to set RUBRIK_MCP_CIMD_ALLOWED_HOSTS or register the client")
+        raise OAuthError("invalid_client", f"clients from {host or 'this URL'} are not allowed on this server; ask "
+                         "your administrator to add the host to RUBRIK_MCP_CIMD_ALLOWED_HOSTS")
+
     def _client(self, client_id: str) -> dict[str, Any]:
         if self.cimd.is_cimd(client_id):
+            self._check_cimd_allowed(client_id)
             return self.cimd.resolve(client_id)
         entry = self._clients.get(client_id)
         if not entry or not entry.get("redirect_uris"):
@@ -573,6 +597,7 @@ class InteractiveAuth:
         if self.cimd.is_cimd(client_id) and not self._session(request):
             try:
                 self.cimd.check_url(client_id)
+                self._check_cimd_allowed(client_id)
             except OAuthError as exc:
                 return _page("Cannot connect", f"<p>{html.escape(exc.description)}</p>", 400)
             return RedirectResponse(f"/login?{urlencode({'next': str(request.url.path) + '?' + request.url.query})}",
@@ -619,8 +644,13 @@ class InteractiveAuth:
         name = html.escape(client.get("client_name") or client_id)
         host = html.escape(urlparse(redirect_uri).hostname or redirect_uri)
         who = html.escape(user.get("email") or user["sub"])
+        if client.get("cimd"):
+            origin = (f"<p>Published by <strong>{html.escape(urlparse(client_id).hostname or client_id)}</strong> "
+                      "(a host your administrator allows).</p>")
+        else:
+            origin = "<p><strong>Registered itself</strong> with this server. Its name is not verified.</p>"
         return _page("Allow access?", (
-            f"<p><strong>{name}</strong> wants to use Rubrik MCP as <strong>{who}</strong>.</p>"
+            f"<p><strong>{name}</strong> wants to use Rubrik MCP as <strong>{who}</strong>.</p>{origin}"
             f"<p>Access: <code>{html.escape(req['scope'])}</code><br>It will return to <code>{host}</code>.</p>"
             "<form method='post' action='/authorize'>"
             f"<input type='hidden' name='request_id' value='{rid}'>"

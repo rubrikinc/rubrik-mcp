@@ -78,14 +78,22 @@ it with no extra setup.
    | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. On Entra ID, use group object IDs. |
    | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. |
    | `RUBRIK_MCP_SESSION_HOURS` | no | How long a sign-in lasts before the user must sign in again. Default 8. |
+   | `RUBRIK_MCP_CIMD_ALLOWED_HOSTS` | for Claude | Exact host names (space or comma separated) whose client metadata documents the server accepts, for example `claude.ai`. Without it, clients that identify with an HTTPS URL are refused. See step 8. |
    | `RUBRIK_MCP_DCR_ENABLED` | no | `true` turns on dynamic client registration at `/register`. Default off. Keep it off unless you need it: Claude and most clients use a Client ID Metadata Document instead. |
    | `RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE` | with DCR | Path to a file that holds a random token of at least 32 characters, for example from `openssl rand -base64 33`. A client must send it as `Authorization: Bearer <token>` to register. The server refuses to start with DCR on and no token. |
 
 8. Decide how AI clients identify themselves:
 
-   - **Claude and other clients that use a Client ID Metadata Document:** do
-     nothing. The client ID is an HTTPS URL that describes the client. Users
-     approve the client on a consent page the first time.
+   - **Claude and other clients that use a Client ID Metadata Document:** set
+     `RUBRIK_MCP_CIMD_ALLOWED_HOSTS` to the host of each client that you
+     trust, for example `claude.ai`. The client ID is an HTTPS URL on that host
+     that describes the client. Users approve the client on a consent page the
+     first time. The page shows the host that published the client.
+
+     *Why:* anyone can publish a document that copies a known client's name
+     but sends the user's sign-in to their own site. The server accepts
+     documents only from the hosts that you list. Without the setting, the
+     server refuses all such clients.
    - **Other clients:** register each one:
 
      ```bash
@@ -110,3 +118,4 @@ it with no extra setup.
 | All users must sign in again after a restart | Sign-in state is in memory, or the server made a new key | Expected for sign-in state. Mount a fixed [signing key](http-signing-key.md). |
 | Group settings have no effect | The ID token has no groups, or Entra ID sends object IDs | Add the `groups` scope (Okta). Use object IDs (Entra ID). |
 | A client says it is not registered | The client does not use a Client ID Metadata Document | Run `rubrik-mcp-xaa add-client` for it. |
+| The server says clients from a host are not allowed | The client's metadata host is not in `RUBRIK_MCP_CIMD_ALLOWED_HOSTS` | If you trust the client, add its host. If you do not know the host, do not add it. |
