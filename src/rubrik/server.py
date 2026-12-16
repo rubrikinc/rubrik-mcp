@@ -30,10 +30,12 @@ import functools
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
@@ -1752,13 +1754,140 @@ _EVENT_FIELDS = (
     "lastActivityMessage failureReason "
     "causeErrorMessage causeErrorReason causeErrorRemedy"
 )
-_EVENT_QUERY = (
-    "query GetEvents($filters: ActivitySeriesFilter, $after: String, "
-    "$sortBy: ActivitySeriesSortField, $sortOrder: SortOrder) { "
-    "activitySeriesConnection(filters: $filters, after: $after, "
-    "sortBy: $sortBy, sortOrder: $sortOrder) { "
-    f"count nodes {{ {_EVENT_FIELDS} }} pageInfo {{ hasNextPage endCursor }} }} }}"
+
+
+def _event_query(include_count: bool) -> str:
+    """Build the activitySeriesConnection query.
+
+    `count` is selected only on request: it runs as a separate COUNT over every
+    matching series and is not limited by the page size. The query never selects
+    the nested activityConnection, which adds one request per 50 series.
+    """
+    count = "count " if include_count else ""
+    return (
+        "query GetEvents($filters: ActivitySeriesFilter, $first: Int, $after: String, "
+        "$sortBy: ActivitySeriesSortField, $sortOrder: SortOrder) { "
+        "activitySeriesConnection(filters: $filters, first: $first, after: $after, "
+        "sortBy: $sortBy, sortOrder: $sortOrder) { "
+        f"{count}nodes {{ {_EVENT_FIELDS} }} pageInfo {{ hasNextPage endCursor }} }} }}"
+    )
+
+
+_EVENT_LIMIT_DEFAULT = 100
+_EVENT_LIMIT_MAX = 500
+_EVENT_PAGE_SIZE = 100
+
+# Filter enum values (EventStatus, EventSeverity, EventType). These differ from the
+# values in the results (for example FAILURE vs Failure), so callers that copy a
+# value from a result into a filter are normalized here instead of failing.
+_EVENT_STATUSES = (
+    "CANCELED", "CANCELING", "FAILURE", "INFO", "PARTIAL_SUCCESS", "QUEUED",
+    "RUNNING", "SUCCESS", "TASK_FAILURE", "TASK_SUCCESS", "UNKNOWN_EVENT_STATUS",
+    "WARNING",
 )
+_EVENT_SEVERITIES = ("SEVERITY_CRITICAL", "SEVERITY_INFO", "SEVERITY_WARNING")
+_EVENT_TYPES = (
+    "AGENT_CLOUD_SECURITY_ALERT", "ANOMALY", "ARCHIVE", "AUTH_DOMAIN", "AWS_EVENT",
+    "BACKUP", "BULK_RECOVERY", "CLASSIFICATION", "CLOUD_DIRECT_ARCHIVE",
+    "CLOUD_NATIVE_SOURCE", "CLOUD_NATIVE_VIRTUAL_MACHINE", "CLOUD_NATIVE_VM",
+    "CONFIGURATION", "CONNECTION", "CONVERSION", "COPY", "DIAGNOSTIC", "DISCOVER",
+    "DISCOVERY", "DOWNLOAD", "EMBEDDED_EVENT", "ENCRYPTION_MANAGEMENT_OPERATION",
+    "FAILOVER", "FILESET", "HARDWARE", "HDFS", "HOST_EVENT", "HYPERV_SCVMM",
+    "HYPERV_SERVER", "IDENTITY_ACTIVITY", "IDENTITY_ALERTS", "IDENTITY_VIOLATION",
+    "INDEX", "INSTANTIATE", "ISOLATED_RECOVERY", "LEGAL_HOLD", "LOCAL_RECOVERY",
+    "LOCK_SNAPSHOT", "LOG_BACKUP", "MAINTENANCE", "NUTANIX_CLUSTER", "OWNERSHIP",
+    "PERMISSION_ASSESSMENT", "PRE_SEEDING", "PROTECTED_OBJECT_DELETION", "QUARANTINE",
+    "RANSOMWARE_INVESTIGATION_ANALYSIS", "RECOVERY", "REENCRYPTION", "REPLICATION",
+    "RESOURCE_OPERATIONS", "SCHEDULE_RECOVERY", "SECURITY_VIOLATION", "SEEDING",
+    "STORAGE", "STORAGE_ARRAY", "STORM_RESOURCE", "SUPPORT", "SYNC", "SYSTEM",
+    "TENANT_OVERLAP", "TENANT_QUOTA", "TEST_FAILOVER", "THREAT_FEED", "THREAT_HUNT",
+    "THREAT_MONITORING", "TPR", "UNKNOWN_EVENT_TYPE", "UPGRADE", "USER_INTELLIGENCE",
+    "VCD", "VCENTER", "VOLUME_GROUP",
+)
+
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _normalize_event_enum(
+    values: "str | list[str] | None",
+    valid: tuple[str, ...],
+    label: str,
+    prefix: str = "",
+) -> "list[str] | None":
+    """Map caller values to filter enum values.
+
+    Accepts one value or a list, in any case, and in result style ("Failure",
+    "Log backup", "TaskFailure"). A value that is already in filter style but not
+    in the known list passes through, because the list can lag the schema; any
+    other unknown value raises with the list of valid values.
+    """
+    if values is None or values == "" or values == []:
+        return None
+    items = [values] if isinstance(values, str) else list(values)
+    known = set(valid)
+    out: list[str] = []
+    for item in items:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        snake = re.sub(r"[^A-Za-z0-9]+", "_", _CAMEL_BOUNDARY.sub("_", raw)).strip("_").upper()
+        candidates = [snake]
+        if prefix and not snake.startswith(prefix):
+            candidates.append(prefix + snake)
+        match = next((c for c in candidates if c in known), None)
+        if match is None and re.fullmatch(r"[A-Z][A-Z0-9_]*", raw):
+            match = raw  # filter style, not in the known list: let the server decide
+        if match is None:
+            raise ValueError(
+                f"{label} {item!r} is not valid. Valid values: {', '.join(valid)}."
+            )
+        if match not in out:
+            out.append(match)
+    return out or None
+
+
+def _event_uuid(value: str, label: str) -> str:
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except ValueError:
+        raise ValueError(
+            f"{label} must be a UUID. For a workload, use the `fid` field from "
+            f"rsc_get_workloads, not the `id` field. Got {value!r}."
+        ) from None
+
+
+def _event_lower_bound(last_hours: float, updated_after: "str | None") -> str:
+    """Return the lastUpdatedTimeGt value. Every query has one."""
+    if updated_after:
+        text = updated_after.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            raise ValueError(
+                "updated_after must be an ISO 8601 timestamp, for example "
+                f"2026-12-14T09:00:00Z. Got {updated_after!r}."
+            ) from None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).isoformat()
+    if not isinstance(last_hours, (int, float)) or not math.isfinite(last_hours) or last_hours <= 0:
+        raise ValueError("last_hours must be a number greater than 0")
+    return (datetime.now(timezone.utc) - timedelta(hours=last_hours)).isoformat()
+
+
+def _events_result(conn: dict, nodes: list, include_count: bool) -> dict:
+    """Result for rsc_get_events. Without a count, truncation comes from paging."""
+    if include_count:
+        return _paginated_result(conn, nodes, "events")
+    has_more = bool((conn.get("pageInfo") or {}).get("hasNextPage"))
+    return {
+        "count": None,
+        "returned": len(nodes),
+        "truncated": has_more or len(conn.get("nodes", [])) > len(nodes),
+        "events": nodes,
+    }
 
 
 _HELP_SOURCES = {"KB_ARTICLES", "PRODUCT_DOCS", "KNOWN_ISSUES"}
@@ -1836,76 +1965,129 @@ def rsc_get_events(
     severity: str | None = None,
     activity_type: str | None = None,
     cluster_id: str | None = None,
-    limit: int = 100,
+    limit: int | None = _EVENT_LIMIT_DEFAULT,
+    object_name_prefix: str | None = None,
+    updated_after: str | None = None,
+    include_count: bool = False,
 ) -> dict:
     """Get recent events and activity for workloads.
 
     Requires a connection to RSC.
 
-    Returns backup jobs, failures, anomalies, and other activity. Always
-    scoped to a time window (default: last 24 hours) to keep queries fast.
+    Returns backup jobs, failures, anomalies, and other activity, newest first.
+    Always scoped to a time window (default: last 24 hours). Events match on the
+    time they were last updated, not the time they started, so a job that started
+    earlier but changed inside the window is included.
 
     For failure details, each event includes the error message, reason, and
-    recommended remedy where available.
+    recommended remedy where available. A job that is waiting or postponed has
+    status QUEUED and severity INFO, and its message gives the reason. When you
+    look for the cause of missed backups, do not filter on FAILURE only.
+
+    Keep queries cheap: filter on exact values (workload_id, cluster_id, status,
+    severity, activity_type), use object_name_prefix when you know how the name
+    starts, and leave include_count off unless you need the total.
 
     Args:
-        last_hours: How far back to look, in hours. Default 24. Always
-            provide this — omitting a time range makes the query very slow.
-        workload_id: Filter to a specific workload FID (from rsc_get_workloads).
-            Use this to answer "why did the backup fail for workload X".
-        object_name: Filter by object name substring.
-        status: Filter by event status. One of: SUCCESS, FAILURE, WARNING,
-            RUNNING, CANCELED, CANCELING, QUEUED, PARTIAL_SUCCESS,
-            TASK_FAILURE, TASK_SUCCESS, INFO.
-        severity: Filter by severity. One of: SEVERITY_CRITICAL,
-            SEVERITY_WARNING, SEVERITY_INFO.
-        activity_type: Filter by activity type. Common values: BACKUP,
-            RECOVERY, REPLICATION, ARCHIVE, ANOMALY, INDEX, LOG_BACKUP.
+        last_hours: How far back to look, in hours. Default 24. Must be greater
+            than 0.
+        workload_id: Filter to a specific workload FID (the `fid` field from
+            rsc_get_workloads, a UUID). Use this to answer "why did the backup
+            fail for workload X".
+        object_name: Filter by object name substring. This is a slow match
+            because it cannot use an index. Prefer object_name_prefix.
+        status: Filter by event status. One value or a list, in any case. One
+            of: SUCCESS, FAILURE, WARNING, RUNNING, CANCELED, CANCELING, QUEUED,
+            PARTIAL_SUCCESS, TASK_FAILURE, TASK_SUCCESS, INFO. Values as they
+            appear in results (for example "Failure") are accepted.
+        severity: Filter by severity. One value or a list. One of:
+            SEVERITY_CRITICAL, SEVERITY_WARNING, SEVERITY_INFO. "Critical" is
+            accepted.
+        activity_type: Filter by activity type. One value or a list. Common
+            values: BACKUP, RECOVERY, REPLICATION, ARCHIVE, ANOMALY, INDEX,
+            LOG_BACKUP, DIAGNOSTIC.
         cluster_id: Filter by Rubrik cluster UUID.
-        limit: Maximum number of events to return. Default 100.
+        limit: Maximum number of events to return. Default 100, maximum 500.
+            A null value uses the default.
+        object_name_prefix: Filter to objects whose name starts with this text.
+            Fast. Use it in place of object_name when you know the start of the
+            name.
+        updated_after: ISO 8601 timestamp (for example 2026-12-14T09:00:00Z).
+            When set, it replaces last_hours. To poll, pass the `lastUpdated`
+            value of the newest event from the previous call.
+        include_count: Set to true to get the total number of matching events.
+            Default false. The total is a separate full count and can be slow
+            on a wide window with loose filters.
 
     Returns:
-        A dict with `count` (true total matching the filter), `returned` (how
-        many events are in this response), `truncated` (True when more events
-        exist than were returned, because of `limit` or the record cap), and
-        `events` (the list of event records). Report `count` for "how many"
-        questions, not `len(events)`.
+        A dict with `returned` (how many events are in this response),
+        `truncated` (True when more events exist than were returned),
+        `events` (the list of event records) and `count`. `count` is the true
+        total only when include_count is true. Otherwise it is null. For
+        "how many" questions, set include_count to true and report `count`,
+        not `len(events)`.
     """
-    if limit is not None and limit < 0:
+    if limit is None:
+        limit = _EVENT_LIMIT_DEFAULT
+    if limit < 0:
         raise ValueError("limit must be a non-negative integer")
+    limit = min(limit, _EVENT_LIMIT_MAX)
+    if object_name and object_name_prefix:
+        raise ValueError("Use either object_name or object_name_prefix, not both")
 
-    after_dt = (datetime.now(timezone.utc) - timedelta(hours=last_hours)).isoformat()
-
-    filters: dict[str, Any] = {"lastUpdatedTimeGt": after_dt}
+    filters: dict[str, Any] = {
+        "lastUpdatedTimeGt": _event_lower_bound(last_hours, updated_after)
+    }
     if workload_id:
-        filters["objectFid"] = [workload_id]
+        filters["objectFid"] = [_event_uuid(workload_id, "workload_id")]
+    if cluster_id:
+        filters["clusterId"] = [_event_uuid(cluster_id, "cluster_id")]
     if object_name:
         filters["objectName"] = object_name
-    if status:
-        filters["lastActivityStatus"] = [status]
-    if severity:
-        filters["severity"] = [severity]
-    if activity_type:
-        filters["lastActivityType"] = [activity_type]
-    if cluster_id:
-        filters["clusterId"] = [cluster_id]
+    if object_name_prefix:
+        filters["objectNamePrefix"] = object_name_prefix
+    statuses = _normalize_event_enum(status, _EVENT_STATUSES, "status")
+    if statuses:
+        filters["lastActivityStatus"] = statuses
+    severities = _normalize_event_enum(severity, _EVENT_SEVERITIES, "severity", "SEVERITY_")
+    if severities:
+        filters["severity"] = severities
+    types = _normalize_event_enum(activity_type, _EVENT_TYPES, "activity_type")
+    if types:
+        filters["lastActivityType"] = types
 
     client = _mcp_rsc_client()
     variables: dict[str, Any] = {
         "filters": filters,
+        "first": max(1, min(limit, _EVENT_PAGE_SIZE)),
         "sortBy": "LAST_UPDATED",
         "sortOrder": "DESC",
     }
     raw = client.execute(
-        _EVENT_QUERY,
+        _event_query(include_count),
         variables=variables,
-        max_records=limit if limit is not None else _resolve_max_records(),
+        max_records=limit,
     )
     conn = _data_or_raise(raw, "activitySeriesConnection")
-    nodes = conn.get("nodes", [])
-    if limit is not None:
-        nodes = nodes[:limit]
-    return _paginated_result(conn, nodes, "events")
+    nodes = conn.get("nodes", [])[:limit]
+    return _events_result(conn, nodes, include_count)
+
+
+def _reject_unknown_tool_args(tool_name: str) -> None:
+    """Make a tool fail on parameters it does not define.
+
+    FastMCP ignores unknown arguments by default. For rsc_get_events that returned
+    the full unfiltered result when a caller used a wrong parameter name.
+    """
+    tool = mcp._tool_manager.get_tool(tool_name)
+    if tool is None:
+        return
+    model = tool.fn_metadata.arg_model
+    model.model_config["extra"] = "forbid"
+    model.model_rebuild(force=True)
+
+
+_reject_unknown_tool_args("rsc_get_events")
 
 
 _CLUSTER_FIELDS = (
