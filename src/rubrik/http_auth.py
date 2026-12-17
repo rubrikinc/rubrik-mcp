@@ -55,9 +55,11 @@ Configuration (environment):
                               publishes no discovery document.
     RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM
                               Token claim that holds groups. Default "groups".
-    RUBRIK_MCP_READ_GROUPS    If set, only members of these groups (or of the
-                              write or admin groups) get any scope. Unset: every
-                              user the identity provider lets sign in gets rsc.read.
+    RUBRIK_MCP_READ_GROUPS    Only members of these groups (or of the write or
+                              admin groups) get any scope. Required with OIDC
+                              sign-in or external issuers; set it to "*" to give
+                              rsc.read to every user the identity provider lets
+                              sign in. (XAA: the Okta app assignment decides.)
     RUBRIK_MCP_WRITE_GROUPS / RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS
                               Groups that add rsc.write / rsc.workflows.admin.
     RUBRIK_MCP_PUBLIC_CLIENTS Client IDs allowed with no secret (public clients),
@@ -72,6 +74,13 @@ State in the config dir (``$RUBRIK_MCP_CONFIG_DIR``):
                               is redeemed once, also after a restart. Mode 0600.
     xaa-clients.json          Clients allowed to redeem ID-JAGs. Manage with
                               ``rubrik-mcp-xaa add-client <client_id>``.
+    xaa-revoked-users.json    Users whose sessions and tokens were revoked, with
+                              the revocation time. Manage with
+                              ``rubrik-mcp-xaa revoke-user <subject>``.
+
+The server watches the client registry and the revocation file, and writes
+every change it sees to its own audit stream (to the SIEM when
+RUBRIK_MCP_AUDIT_LOG=stdout), also for a hand edit of the file.
 """
 
 from __future__ import annotations
@@ -86,6 +95,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -136,6 +146,9 @@ _LEEWAY_SECONDS = 30  # access tokens we issue ourselves
 _SIGNING_KEY_FILE = "xaa-signing-key.pem"
 _CLIENTS_FILE = "xaa-clients.json"
 _REPLAY_FILE = "xaa-replay.jsonl"
+_REVOKED_FILE = "xaa-revoked-users.json"
+# RUBRIK_MCP_READ_GROUPS value that gives rsc.read to everyone who can sign in.
+READ_GROUPS_EVERYONE = "*"
 # Claude presents its Client ID Metadata Document URL as client_id, as a public
 # client (no secret). Enterprise Managed Auth does not allow DCR, so the client
 # must be known in advance.
@@ -174,10 +187,13 @@ def scopes_from_groups(groups: list[str], write_groups: list[str], admin_groups:
                        read_groups: list[str] | None = None) -> set[str]:
     """Scopes a user gets from identity provider groups.
 
-    With no read groups configured, every user the identity provider lets sign
-    in gets rsc.read. With read groups configured, a user must be in a read,
-    write or admin group, or gets no scope at all (and so no token).
+    With read groups configured, a user must be in a read, write or admin
+    group, or gets no scope at all (and so no token). With no read groups, or
+    with the "*" read group, every user the identity provider lets sign in
+    gets rsc.read.
     """
+    if read_groups and READ_GROUPS_EVERYONE in read_groups:
+        read_groups = None
     if read_groups and not set(groups) & (set(read_groups) | set(write_groups) | set(admin_groups)):
         return set()
     granted = {SCOPE_READ}
@@ -291,6 +307,17 @@ class XaaConfig:
             _check_url("RUBRIK_MCP_EXTERNAL_ISSUERS", e)
             if e == issuer:
                 raise AuthConfigError("RUBRIK_MCP_EXTERNAL_ISSUERS must not include this server's own issuer")
+        read_groups = _split(env.get("RUBRIK_MCP_READ_GROUPS"))
+        if (oidc_enabled or external) and not read_groups:
+            # Fail closed: OIDC sign-in and external tokens let in anyone the
+            # identity provider issues a token to, often every employee. The
+            # read-only service account sees the whole organization, so the
+            # operator must name who may read (or say "*" on purpose).
+            raise AuthConfigError(
+                "RUBRIK_MCP_READ_GROUPS is required with OIDC sign-in or external issuers: name the "
+                "groups whose members may read (write and admin groups are included), or set it to "
+                "\"*\" to let every user your identity provider signs in read through the read-only "
+                "service account")
         jwks_uri = (env.get("RUBRIK_MCP_EXTERNAL_JWKS_URI") or "").strip()
         if jwks_uri:
             _check_url("RUBRIK_MCP_EXTERNAL_JWKS_URI", jwks_uri)
@@ -302,7 +329,7 @@ class XaaConfig:
                    external_jwks_uri=jwks_uri,
                    external_groups_claim=(env.get("RUBRIK_MCP_EXTERNAL_GROUPS_CLAIM") or "groups").strip(),
                    write_groups=write_groups, admin_groups=admin_groups,
-                   read_groups=_split(env.get("RUBRIK_MCP_READ_GROUPS")),
+                   read_groups=read_groups,
                    oidc_enabled=oidc_enabled)
 
 
@@ -337,6 +364,31 @@ def load_signing_key(path: Path) -> ec.EllipticCurvePrivateKey:
     if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
         raise AuthConfigError(f"{path} is not an EC P-256 (prime256v1) private key, which ES256 needs")
     return key
+
+
+def check_tls_key_strength(path: Path) -> str:
+    """Refuse a TLS private key weaker than RSA 2048 or EC P-256. Returns a description.
+
+    Accepts RSA of 2048 bits or more, EC on P-256, P-384 or P-521, and Ed25519
+    or Ed448. The key must be an unencrypted PEM file, as the listener loads it
+    without a passphrase.
+    """
+    from cryptography.hazmat.primitives.asymmetric import ed448, ed25519, rsa
+    try:
+        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    except (ValueError, TypeError) as exc:
+        raise AuthConfigError(f"TLS key {path} is not an unencrypted PEM private key: {exc}") from None
+    if isinstance(key, rsa.RSAPrivateKey):
+        if key.key_size < 2048:
+            raise AuthConfigError(f"TLS key {path} is RSA {key.key_size}; use RSA 2048 or larger, or EC P-256")
+        return f"RSA {key.key_size}"
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        if key.curve.name not in ("secp256r1", "secp384r1", "secp521r1"):
+            raise AuthConfigError(f"TLS key {path} uses curve {key.curve.name}; use P-256, P-384 or P-521")
+        return f"EC {key.curve.name}"
+    if isinstance(key, (ed25519.Ed25519PrivateKey, ed448.Ed448PrivateKey)):
+        return type(key).__name__.replace("PrivateKey", "")
+    raise AuthConfigError(f"TLS key {path} has an unsupported key type {type(key).__name__}")
 
 
 def signing_key_for(cfg: "XaaConfig", env: dict[str, str] | None = None,
@@ -426,7 +478,8 @@ class ClientRegistry:
 
     def add(self, client_id: str, scopes: list[str] | None = None,
             redirect_uris: list[str] | None = None, public: bool = False,
-            dynamic: bool = False, client_name: str | None = None) -> str | None:
+            dynamic: bool = False, client_name: str | None = None,
+            changed_by: str | None = None) -> str | None:
         """Register a client. Returns its secret, or None for a public client.
 
         A client with redirect_uris can use the OAuth authorization code flow;
@@ -449,6 +502,8 @@ class ClientRegistry:
             entry["dynamic"] = True
         if client_name:
             entry["client_name"] = client_name
+        if changed_by:
+            entry["changed_by"] = changed_by
         data[client_id] = entry
         self._save(data)
         return secret
@@ -459,6 +514,142 @@ class ClientRegistry:
             raise AuthConfigError(f"client {client_id!r} is not registered")
         del data[client_id]
         self._save(data)
+
+
+class RevokedUsers:
+    """Users whose sessions and tokens were revoked: subject -> revocation time.
+
+    A token, ID-JAG, authorization code or refresh token for that subject that
+    was issued at or before the revocation time is refused. A new sign-in
+    after it works, so to keep a user out, also remove them in the identity
+    provider. Re-read when the file changes, so ``revoke-user`` takes effect
+    at once, on every replica that shares the config directory.
+    """
+
+    def __init__(self, path: Path | None = None):
+        self.path = path or policy.rubrik_dir() / _REVOKED_FILE
+        self._lock = threading.Lock()
+        self._stamp: tuple[int, int] | None = None
+        self._data: dict[str, Any] = {}
+
+    def load(self) -> dict[str, Any]:
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            with self._lock:
+                self._stamp, self._data = None, {}
+            return {}
+        stamp = (st.st_mtime_ns, st.st_size)
+        with self._lock:
+            if stamp == self._stamp:
+                return self._data
+        data = json.loads(self.path.read_text())
+        if not isinstance(data, dict):
+            raise AuthConfigError(f"{self.path} must contain a JSON object")
+        with self._lock:
+            self._stamp, self._data = stamp, data
+        return data
+
+    def revoked_at(self, sub: str) -> int | None:
+        entry = self.load().get(sub)
+        if isinstance(entry, dict) and isinstance(entry.get("revoked_at"), (int, float)):
+            return int(entry["revoked_at"])
+        return None
+
+    def is_revoked(self, sub: str, issued_at: int | float | None) -> bool:
+        """True when the user was revoked at or after issued_at (or issued_at is unknown)."""
+        at = self.revoked_at(sub)
+        if at is None:
+            return False
+        return issued_at is None or int(issued_at) <= at
+
+    def revoke(self, sub: str, changed_by: str | None = None) -> int:
+        data = dict(self.load())
+        now = int(time.time())
+        data[sub] = {"revoked_at": now, **({"changed_by": changed_by} if changed_by else {})}
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, self.path)
+        return now
+
+
+def _registry_view(data: dict[str, Any]) -> dict[str, Any]:
+    """Client registry entries without secret hashes, for change audit."""
+    return {cid: {k: v for k, v in e.items() if k != "secret_sha256"} if isinstance(e, dict) else e
+            for cid, e in data.items()}
+
+
+class AdminChangeWatcher:
+    """Write every change to the client registry or revocation file to the audit log.
+
+    The CLI runs as the operator and could write its own audit entries only
+    where the operator can edit them. This server writes them instead, to its
+    audit stream (the SIEM with RUBRIK_MCP_AUDIT_LOG=stdout). It also sees a
+    hand edit of either file. At start it records the full state, so a change
+    made while the server was down shows up as a difference between two
+    entries.
+    """
+
+    def __init__(self, clients: "ClientRegistry", revoked: RevokedUsers,
+                 audit: logging.Logger | None, interval: float = 2.0):
+        self._clients, self._revoked, self._audit = clients, revoked, audit
+        self._interval = interval
+        self._lock = threading.Lock()
+        self._last_clients: dict[str, Any] | None = None
+        self._last_revoked: dict[str, Any] | None = None
+        self._stop = threading.Event()
+
+    def _read(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        return _registry_view(self._clients._load()), dict(self._revoked.load())
+
+    def check(self) -> None:
+        """Compare the files with the last state seen, and audit each difference."""
+        try:
+            clients, revoked = self._read()
+        except (OSError, ValueError, AuthConfigError) as exc:
+            audit_event(self._audit, "admin_state_unreadable", error=str(exc)[:200])
+            return
+        with self._lock:
+            if self._last_clients is None:
+                self._last_clients, self._last_revoked = clients, revoked
+                audit_event(self._audit, "admin_state_loaded", clients=sorted(clients),
+                            revoked_users=sorted(revoked))
+                return
+            old_c, old_r = self._last_clients, self._last_revoked or {}
+            self._last_clients, self._last_revoked = clients, revoked
+        for cid in sorted(set(clients) - set(old_c)):
+            e = clients[cid] if isinstance(clients[cid], dict) else {}
+            audit_event(self._audit, "client_registry_added", client_id=cid, changed_by=e.get("changed_by"),
+                        scopes=e.get("scopes"), redirect_uris=e.get("redirect_uris"),
+                        public=e.get("public"), dynamic=e.get("dynamic"))
+        for cid in sorted(set(old_c) - set(clients)):
+            audit_event(self._audit, "client_registry_removed", client_id=cid)
+        for cid in sorted(set(old_c) & set(clients)):
+            if old_c[cid] != clients[cid]:
+                e = clients[cid] if isinstance(clients[cid], dict) else {}
+                audit_event(self._audit, "client_registry_changed", client_id=cid, changed_by=e.get("changed_by"))
+        for sub in sorted(revoked):
+            if revoked[sub] != old_r.get(sub):
+                e = revoked[sub] if isinstance(revoked[sub], dict) else {}
+                audit_event(self._audit, "user_revoked", sub=sub, revoked_at=e.get("revoked_at"),
+                            changed_by=e.get("changed_by"))
+        for sub in sorted(set(old_r) - set(revoked)):
+            audit_event(self._audit, "user_revocation_removed", sub=sub)
+
+    def start(self) -> None:
+        self.check()
+
+        def _loop() -> None:
+            while not self._stop.wait(self._interval):
+                self.check()
+
+        threading.Thread(target=_loop, name="rubrik-mcp-admin-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
 
 
 def check_redirect_uri(uri: str) -> None:
@@ -571,7 +762,8 @@ class ReplayCache:
     holds IDs and expiry times only, no secrets; expired entries are dropped
     when the file is compacted. It protects one server process. Several
     replicas behind a load balancer need a shared store with the same
-    interface; until then, one replica or sticky routing is required.
+    interface; until then, XAA needs exactly one replica (sticky routing does
+    not help: it routes by what the caller sends).
     """
 
     def __init__(self, path: Path | None = None):
@@ -645,10 +837,12 @@ class ReplayCache:
 class XaaAuthorizationServer:
     def __init__(self, config: XaaConfig, signing_key: ec.EllipticCurvePrivateKey,
                  clients: ClientRegistry, issuer_keys: Any | None = None,
-                 audit: logging.Logger | None = None, replay: ReplayCache | None = None):
+                 audit: logging.Logger | None = None, replay: ReplayCache | None = None,
+                 revoked: RevokedUsers | None = None):
         self.config = config
         self._key = signing_key
         self._clients = clients
+        self._revoked = revoked
         self._issuer_keys = issuer_keys or IssuerKeys()
         self._audit = audit
         self._replay = replay or ReplayCache()
@@ -722,6 +916,9 @@ class XaaAuthorizationServer:
         # 6. Client.
         if claims.get("client_id") != client_id:
             raise OAuthError("invalid_grant", "assertion was not issued to this client")
+        # Revoked user: an ID-JAG from before the revocation is refused.
+        if self._revoked is not None and self._revoked.is_revoked(str(claims["sub"]), claims.get("iat")):
+            raise OAuthError("invalid_grant", "this user's access was revoked; the identity provider must issue a new assertion")
         # 9. Replay: each jti from an issuer is accepted once.
         if not self._replay.check_and_remember(iss, str(claims["jti"]), int(claims["exp"])):
             raise OAuthError("invalid_grant", "assertion already used")
@@ -824,6 +1021,10 @@ class XaaAuthorizationServer:
 # Access token check on /mcp
 # ---------------------------------------------------------------------------
 
+class _RevokedToken(Exception):
+    """A valid token for a user revoked after it was issued."""
+
+
 _EXTERNAL_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512"]
 
 
@@ -837,8 +1038,9 @@ class LocalTokenVerifier(TokenVerifier):
     """
 
     def __init__(self, config: XaaConfig, public_key: Any, audit: logging.Logger | None = None,
-                 external_keys: Any = None):
+                 external_keys: Any = None, revoked: RevokedUsers | None = None):
         self._config = config
+        self._revoked = revoked
         self._pub = public_key
         self._audit = audit
         self._external_keys = external_keys or (
@@ -899,6 +1101,18 @@ class LocalTokenVerifier(TokenVerifier):
                     **({"jti": claims["jti"]} if "jti" in claims else {})},
         )
 
+    def _check_revoked(self, token: str, access: AccessToken) -> AccessToken:
+        if self._revoked is None:
+            return access
+        try:
+            iat = jwt.decode(token, options={"verify_signature": False}).get("iat")
+        except jwt.PyJWTError:
+            iat = None
+        if self._revoked.is_revoked(str(access.subject), iat):
+            self._reject(token, "user access revoked")
+            raise _RevokedToken()
+        return access
+
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
             iss = jwt.decode(token, options={"verify_signature": False}).get("iss")
@@ -907,10 +1121,12 @@ class LocalTokenVerifier(TokenVerifier):
             return None
         try:
             if iss == self._config.issuer:
-                return self._verify_local(token)
+                return self._check_revoked(token, self._verify_local(token))
             if iss in self._config.external_issuers:
                 # Key discovery is blocking I/O on a cache miss.
-                return await anyio.to_thread.run_sync(self._verify_external, token, iss)
+                return self._check_revoked(token, await anyio.to_thread.run_sync(self._verify_external, token, iss))
+        except _RevokedToken:
+            return None
         except jwt.PyJWTError as exc:
             self._reject(token, str(exc))
             return None
@@ -926,14 +1142,22 @@ class LocalTokenVerifier(TokenVerifier):
 # Admin CLI: rubrik-mcp-xaa
 # ---------------------------------------------------------------------------
 
-def _cli_audit(event: str, **fields: Any) -> None:
-    """Record an administrator change in the audit log file, with the OS user who made it."""
-    from rubrik import audit as audit_mod
+def _os_user() -> str | None:
     try:
-        os_user = getpass.getuser()
+        return getpass.getuser()
     except Exception:
-        os_user = str(os.getuid()) if hasattr(os, "getuid") else None
-    audit_event(audit_mod.file_logger("rubrik.mcp.audit.cli"), event, os_user=os_user, via="rubrik-mcp-xaa", **fields)
+        return str(os.getuid()) if hasattr(os, "getuid") else None
+
+
+def _cli_audit(event: str, **fields: Any) -> None:
+    """Record an administrator change in the local audit file, with the OS user who made it.
+
+    This copy is for the operator. The record that counts is the one the
+    running server writes to its audit stream when it sees the change
+    (AdminChangeWatcher), because the operator cannot change that one.
+    """
+    from rubrik import audit as audit_mod
+    audit_event(audit_mod.file_logger("rubrik.mcp.audit.cli"), event, os_user=_os_user(), via="rubrik-mcp-xaa", **fields)
 
 
 def admin_main(argv: list[str] | None = None) -> None:
@@ -949,11 +1173,29 @@ def admin_main(argv: list[str] | None = None) -> None:
     rm = sub.add_parser("remove-client", help="remove a registered client; its secret stops working at once")
     rm.add_argument("client_id")
     sub.add_parser("list-clients", help="list registered client IDs")
+    rv = sub.add_parser("revoke-user", help="end every session and token of one user at once "
+                        "(the subject from the audit log); also remove the user in your identity provider")
+    rv.add_argument("subject")
+    sub.add_parser("list-revoked-users", help="list revoked users and when they were revoked")
     args = parser.parse_args(argv)
     reg = ClientRegistry()
+    if args.cmd == "revoke-user":
+        at = RevokedUsers().revoke(args.subject, changed_by=_os_user())
+        _cli_audit("user_revoked", sub=args.subject, revoked_at=at)
+        print(f"Revoked {args.subject} at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(at))}. Tokens, "
+              "refresh tokens and sign-in sessions issued before now stop working at once. A new sign-in "
+              "still works, so also remove the user in your identity provider.")
+        return
+    if args.cmd == "list-revoked-users":
+        for sub_, e in sorted(RevokedUsers().load().items()):
+            at = e.get("revoked_at") if isinstance(e, dict) else None
+            when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at)) if at else "?"
+            print(f"{sub_}\t{when}")
+        return
     if args.cmd == "add-client":
         scopes = [s for s in args.scopes.replace(",", " ").split() if s]
-        secret = reg.add(args.client_id, scopes, redirect_uris=args.redirect_uri, public=args.public)
+        secret = reg.add(args.client_id, scopes, redirect_uris=args.redirect_uri, public=args.public,
+                         changed_by=_os_user())
         _cli_audit("client_added", client_id=args.client_id, scopes=scopes or None,
                    redirect_uris=args.redirect_uri or None, public=args.public)
         print(f"client_id:     {args.client_id}")

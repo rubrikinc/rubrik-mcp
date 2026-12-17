@@ -62,8 +62,8 @@ it with no extra setup.
 
 6. Assign the users or groups who can sign in.
 
-   *This does:* every assigned user gets `rsc.read`. To limit `rsc.read` to
-   some of the assigned users, also set `RUBRIK_MCP_READ_GROUPS` (step 7).
+   *This does:* these users can sign in. `RUBRIK_MCP_READ_GROUPS` (step 7)
+   then decides which of them get `rsc.read`.
 
 7. Set these environment variables on the server:
 
@@ -74,7 +74,7 @@ it with no extra setup.
    | `RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE` | yes | Path to a file that holds the client secret, for example a mounted secret. The server does not accept the secret from an environment variable. See [Secrets](http-secrets.md). |
    | `RUBRIK_MCP_OIDC_SCOPES` | no | The scopes that the server asks your identity provider for. Default `openid profile email`. For Okta, add `groups`. |
    | `RUBRIK_MCP_OIDC_GROUPS_CLAIM` | no | The ID token claim that holds groups. Default `groups`. |
-   | `RUBRIK_MCP_READ_GROUPS` | no | If set, only members of these groups (or of the write or admin groups) can sign in. Other users see a "No access" page. |
+   | `RUBRIK_MCP_READ_GROUPS` | yes | Only members of these groups (or of the write or admin groups) can sign in. Other users see a "No access" page. Set it to `*` only if every user that you assigned in step 6 may read RSC data. |
    | `RUBRIK_MCP_WRITE_GROUPS` | no | Groups whose members get `rsc.write`. On Entra ID, use group object IDs. |
    | `RUBRIK_MCP_WORKFLOW_ADMIN_GROUPS` | no | Groups whose members get `rsc.workflows.admin`. |
    | `RUBRIK_MCP_SESSION_HOURS` | no | How long a sign-in lasts before the user must sign in again. Default 8. |

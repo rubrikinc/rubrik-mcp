@@ -426,8 +426,10 @@ def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
 class InteractiveAuth:
     def __init__(self, xaa: XaaConfig, oidc: OidcConfig, signing_key: ec.EllipticCurvePrivateKey,
                  clients: ClientRegistry, provider: OidcProvider | None = None,
-                 cimd: CimdResolver | None = None, audit: logging.Logger | None = None):
+                 cimd: CimdResolver | None = None, audit: logging.Logger | None = None,
+                 revoked: Any = None):
         self.xaa = xaa
+        self._revoked = revoked   # http_auth.RevokedUsers, or None
         self.oidc = oidc
         self._key = signing_key
         self._clients = clients
@@ -453,9 +455,16 @@ class InteractiveAuth:
     def _log(self, event: str, **fields: Any) -> None:
         audit_event(self._audit, event, **fields)
 
+    def _user_revoked(self, user: dict[str, Any]) -> bool:
+        return self._revoked is not None and self._revoked.is_revoked(user["sub"], user.get("signed_in"))
+
     def _session(self, request: Request) -> dict[str, Any] | None:
         sid = request.cookies.get(_SESSION_COOKIE)
-        return self._sessions.get(sid) if sid else None
+        user = self._sessions.get(sid) if sid else None
+        if user is not None and self._user_revoked(user):
+            self._sessions.pop(sid)
+            return None
+        return user
 
     def _set_session_cookie(self, response: Response, sid: str) -> None:
         response.set_cookie(_SESSION_COOKIE, sid, max_age=self.oidc.session_hours * 3600, httponly=True,
@@ -700,6 +709,11 @@ class InteractiveAuth:
     def _tokens(self, grant: dict[str, Any], family: str, session_expires: int,
                 grant_type: str = "authorization_code") -> dict[str, Any]:
         user, client = grant["user"], grant["client"]
+        if self._user_revoked(user):
+            dropped = self._refresh.delete_where(lambda e: e["family"] == family)
+            self._log("oauth_token_denied_revoked_user", sub=user["sub"], client_id=client["client_id"],
+                      grant_type=grant_type, revoked=dropped)
+            raise OAuthError("invalid_grant", "this user's access was revoked; sign in again")
         remaining = session_expires - _now()
         if remaining <= 0:
             raise OAuthError("invalid_grant", "the sign-in has expired; sign in again")

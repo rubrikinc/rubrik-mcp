@@ -113,4 +113,4 @@ server's issuer URL as `https://<host name>`. On the server,
 | The agent cannot exchange its ID-JAG | The agent is not registered on the server, or its secret is lost | Run `rubrik-mcp-xaa add-client` again and give the new secret to the agent. Remove the old client with `rubrik-mcp-xaa remove-client`. |
 | The server rejects the ID-JAG issuer | `RUBRIK_MCP_TRUSTED_ISSUERS` names a custom authorization server | Use the Okta org URL. |
 | The token has no scope | The resource connection in Okta has no scope that is also in `RUBRIK_MCP_SCOPES` | Add `rsc.read` (or more) to both. |
-| Users get random 401 errors behind a load balancer | Replicas have different signing keys, or a used ID-JAG reached another replica | Share one [signing key](http-signing-key.md), and run one replica or use sticky routing. |
+| Users get random 401 errors behind a load balancer | Replicas have different signing keys, or a used ID-JAG reached another replica | Run exactly one replica for XAA. The check that each ID-JAG is used once covers one replica. |

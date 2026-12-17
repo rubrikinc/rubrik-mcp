@@ -223,7 +223,8 @@ def test_without_explicit_file_the_config_dir_key_is_used(tmp_path):
 
 def test_external_tokens_only_server_writes_no_key(tmp_path):
     cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER,
-                                        "RUBRIK_MCP_EXTERNAL_ISSUERS": "https://login.example.com"})
+                                        "RUBRIK_MCP_EXTERNAL_ISSUERS": "https://login.example.com",
+                                        "RUBRIK_MCP_READ_GROUPS": "*"})
     assert not cfg.has_local_auth_server
     # Even a bad explicit setting is ignored: this server never signs a token.
     key = http_auth.signing_key_for(cfg, {"RUBRIK_MCP_SIGNING_KEY_FILE": str(tmp_path / "nope.pem")},

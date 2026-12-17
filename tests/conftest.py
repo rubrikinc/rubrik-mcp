@@ -28,7 +28,8 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_integration)
 
 
-_HTTP_MODULES = {"test_external_tokens", "test_http_auth", "test_oauth_flow", "test_http_hardening"}
+_HTTP_MODULES = {"test_external_tokens", "test_http_auth", "test_oauth_flow", "test_http_hardening",
+                 "test_http_revocation_and_audit"}
 
 
 @pytest.fixture(autouse=True)

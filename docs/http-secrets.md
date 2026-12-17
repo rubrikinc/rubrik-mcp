@@ -16,8 +16,11 @@ rotate it and how to cut off access fast.
 | DCR initial access token | Lets a client register itself at `/register`, if you turn dynamic client registration on. | `RUBRIK_MCP_DCR_INITIAL_ACCESS_TOKEN_FILE` | SSO sign-in, only with DCR on |
 | Registered client secrets | Let registered AI clients get tokens. The server makes each secret with `secrets.token_urlsafe(32)` (256 bits) and stores only its SHA-256 hash. | `xaa-clients.json` in the config folder | SSO sign-in, Okta XAA |
 
-The server also writes the RSC access token (not the secret) to
-`~/.rsc/token_cache_<hash>.json`, with mode `0600`, until the token expires.
+In HTTP mode the server keeps the RSC access tokens of both service accounts
+in process memory only. It never writes them to disk, and every tool call
+shares them, so the server signs in to RSC once per service account and again
+only when a token expires. (In stdio mode, the server keeps the token in
+`~/.rsc/token_cache_<hash>.json`, mode `0600`, so separate runs reuse it.)
 
 The server never puts a secret or an access token in a tool result or in the
 audit log. It sends the RSC secret only to the RSC token endpoint.
@@ -61,8 +64,8 @@ think a secret leaked.
 2. Replace the mounted file with the new file.
 
 3. Do nothing else. The server reads the credential file each time it needs a
-   new token. When RSC rejects the cached token, the server deletes the cache,
-   gets a new token with the new secret and retries the call.
+   new token. When RSC rejects the cached token, the server drops it, gets a
+   new token with the new secret and retries the call.
 
 > **Note:** this automatic refresh needs rubrik-mcp 0.13.20261130 or later.
 > On an earlier version, delete `~/.rsc/token_cache_*.json` on the server after

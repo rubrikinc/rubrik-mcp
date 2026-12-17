@@ -40,7 +40,8 @@ class _Keys:
 
 def _cfg(**env):
     return http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_EXTERNAL_ISSUERS": EXT,
-                                         "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers", **env})
+                                         "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers",
+                                         "RUBRIK_MCP_READ_GROUPS": "*", **env})
 
 
 def _tok(key, **over):
@@ -136,7 +137,7 @@ def test_external_only_server_end_to_end(monkeypatch, tmp_path, ext_key):
     for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_OIDC_ISSUER"):
         monkeypatch.delenv(k, raising=False)
     for k, v in {"RUBRIK_MCP_CONFIG_DIR": str(tmp_path), "RUBRIK_MCP_ISSUER": ISSUER,
-                 "RUBRIK_MCP_EXTERNAL_ISSUERS": EXT}.items():
+                 "RUBRIK_MCP_EXTERNAL_ISSUERS": EXT, "RUBRIK_MCP_READ_GROUPS": "*"}.items():
         monkeypatch.setenv(k, v)
     fresh = FastMCP("rubrik-test")
     monkeypatch.setattr(server, "mcp", fresh)

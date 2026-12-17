@@ -53,7 +53,7 @@ A scope is a permission that the server gives to a user. The server has three:
 
 | Scope | What it allows |
 |-------|----------------|
-| `rsc.read` | Read tools and read-only API queries. Every signed-in user gets it, unless you set `RUBRIK_MCP_READ_GROUPS` (see Part B). |
+| `rsc.read` | Read tools and read-only API queries. SSO sign-in and gateway tokens: members of `RUBRIK_MCP_READ_GROUPS` (see Part B). Okta XAA: the users you assign to the app in Okta. |
 | `rsc.write` | The write tools, if the gating policy also allows them. Write tools are off by default. |
 | `rsc.workflows.admin` | Save and delete saved workflows. All users of the server share these workflows. |
 
@@ -145,9 +145,9 @@ You need:
    | `RUBRIK_MCP_ISSUER` | yes | The server's public HTTPS URL, for example `https://mcp.example.com`. The server accepts only tokens for this URL. |
    | `RSC_SERVICE_ACCOUNT_FILE` | yes | Path to the service account file from Part A, step 1. The server does not accept `RSC_CLIENT_SECRET` in HTTP mode. |
    | `RUBRIK_MCP_READ_SERVICE_ACCOUNT_FILE` | yes | Path to the read-only service account file from Part A, step 2. |
-   | `RUBRIK_MCP_TLS_CERT_FILE`, `RUBRIK_MCP_TLS_KEY_FILE` | yes, off loopback | The server's TLS certificate (it can include the chain) and its private key. Other users must not be able to read the key file. |
+   | `RUBRIK_MCP_TLS_CERT_FILE`, `RUBRIK_MCP_TLS_KEY_FILE` | yes, off loopback | The server's TLS certificate (it can include the chain) and its unencrypted PEM private key. The key must be RSA 2048 or larger, EC P-256, P-384 or P-521, or Ed25519. The server refuses a weaker key, and a key file that other users can read. |
    | `RUBRIK_MCP_ALLOW_PLAIN_HTTP` | no | `true` allows plain HTTP on an address other than loopback. Use it only when a service mesh encrypts traffic to the server. |
-   | `RUBRIK_MCP_READ_GROUPS` | no | SSO sign-in and gateway tokens: if set, only members of these groups (or of the write or admin groups) get any scope. Use it when not every user who can sign in to your identity provider may read RSC data. For Okta XAA, assign the app in Okta to the right users instead. |
+   | `RUBRIK_MCP_READ_GROUPS` | yes, for SSO sign-in and gateway tokens | Only members of these groups (or of the write or admin groups) get any scope. The read-only service account can see your whole RSC organization, so the server refuses to start without this setting on these paths. Set it to `*` only if every user who can sign in to your identity provider may read RSC data. For Okta XAA, assign the app in Okta to the right users instead. |
    | `RUBRIK_MCP_AUDIT_LOG` | no | `file` (default) writes `mcp-audit.log` in the config folder. `stdout` writes audit entries to standard output, so that your platform sends them to your SIEM. |
    | `FORWARDED_ALLOW_IPS` | no | Addresses of your proxies. The server then takes the client address for audit entries from the proxy's `X-Forwarded-For` header. Default `127.0.0.1`. |
    | `RUBRIK_MCP_SCOPES` | no | The upper limit on the scopes that the server can grant. Default: all three (`rsc.read rsc.write rsc.workflows.admin`). Your path's group settings decide which users get which scope. Set it to `rsc.read` to make the whole server read-only. |
@@ -202,13 +202,30 @@ Do this part after you finish your path's guide.
    one year, or longer if your policy requires it. The server rotates the file
    at 10 MB and keeps three old files, so forward it before the oldest file is
    deleted.
-3. **Okta XAA: run one replica, or route each client to the same replica,
-   and keep the config folder on persistent storage.** The server records each
-   Okta identity assertion it accepts in `xaa-replay.jsonl` in the config
-   folder, so it refuses a second use of the same assertion, also after a
-   restart. The file is not shared between replicas (see
-   [Limits](#limits-in-this-preview)).
-4. **Decommission.** When you stop using a server, delete its service accounts
+3. **Okta XAA: run exactly one replica, and keep the config folder on
+   persistent storage.** The server records each Okta identity assertion it
+   accepts in `xaa-replay.jsonl` in the config folder, so it refuses a second
+   use of the same assertion, also after a restart. Other replicas do not see
+   the file. Sticky routing does not help here: it routes by what the caller
+   sends, so a person who copies an assertion can reach another replica. See
+   [Limits](#limits-in-this-preview).
+4. **Know how to remove one user at once.** If a user's account is
+   compromised or the user leaves, run
+   `rubrik-mcp-xaa revoke-user <subject>` on a host that shares the config
+   folder. Get the subject from the user's audit entries (`sub`). The server
+   then refuses every access token, refresh token, sign-in session and Okta
+   assertion that was issued to that user before that moment, on its next
+   request. A new sign-in still works, so also disable the user in your
+   identity provider.
+5. **Know where admin changes are recorded.** The server watches the client
+   registry and the revocation file. It writes each change that it sees
+   (`client_registry_added`, `client_registry_removed`,
+   `client_registry_changed`, `user_revoked`) to its own audit stream, with
+   the OS user that the CLI recorded. It also sees an edit made without the
+   CLI. At start it records the full list of clients and revoked users
+   (`admin_state_loaded`). With `RUBRIK_MCP_AUDIT_LOG=stdout`, these entries
+   go to your SIEM, where the operator cannot change them.
+6. **Decommission.** When you stop using a server, delete its service accounts
    in RSC, delete the OIDC app in your identity provider, and delete the
    signing key, the client registry and the config folder. Keep the audit log
    for its retention period.
@@ -230,15 +247,16 @@ Each path guide has its own troubleshooting table too.
    service account. The MCP audit log shows the user.
 2. Quorum Authorization in RSC does not cover service account actions.
 3. The gating policy and saved workflows are shared by all users of one server.
-4. SSO sign-in state is in memory and is not shared between replicas.
+4. SSO sign-in state is in memory and is not shared between replicas. For
+   SSO sign-in, run one replica or use sticky sessions.
 5. The check that each Okta identity assertion (ID-JAG) is used only once
    covers one replica. It survives a restart (`xaa-replay.jsonl`), but other
-   replicas do not see it. Assertions expire after a few minutes, and a
-   confidential client also needs its client secret to use one. Run one
-   replica for XAA, or route each client to one replica. A shared store for
-   several replicas is planned.
-6. To remove one user's access before the sign-in ends (default 8 hours),
-   remove the user from the groups and set a shorter `RUBRIK_MCP_SESSION_HOURS`.
-   The server has no command yet that ends one user's sessions. Replacing the
-   signing key and restarting ends every session.
+   replicas do not see it. For XAA, run exactly one replica. A shared replay
+   store for several replicas is planned before general availability.
+6. A refresh does not read the user's groups again. A change to a user's
+   groups takes effect at the next sign-in (default 8 hours,
+   `RUBRIK_MCP_SESSION_HOURS`). To remove a user at once, use
+   `rubrik-mcp-xaa revoke-user` (see Production requirements). Okta XAA has
+   no refresh token: Okta checks the user again for each new assertion, at
+   least every 15 minutes.
 7. Testing so far is with Okta. Entra ID testing is not complete.

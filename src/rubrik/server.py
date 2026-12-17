@@ -138,7 +138,24 @@ def _caller_fields() -> dict[str, Any]:
     for k in ("email", "idp_iss"):
         if token.claims and token.claims.get(k):
             fields[k] = token.claims[k]
+    ip = _request_client_ip()
+    if ip:
+        fields["client_ip"] = ip
     return fields
+
+
+def _request_client_ip() -> str | None:
+    """Address of the HTTP client of the current tool call.
+
+    Behind a proxy, uvicorn takes it from X-Forwarded-For only when the proxy
+    is in FORWARDED_ALLOW_IPS, so a caller cannot set it.
+    """
+    try:
+        request = mcp.get_context().request_context.request
+    except Exception:
+        return None
+    client = getattr(request, "client", None)
+    return getattr(client, "host", None)
 
 
 class ScopeError(PermissionError):
@@ -368,6 +385,11 @@ def _client_app_token(info: Any) -> str | None:
 # in HTTP mode so RSC usage data can tell HTTP deployments apart from stdio.
 # stdio sends no token, so its User-Agent matches earlier releases.
 _TRANSPORT_TOKEN: str | None = None
+# How rsc-client caches RSC access tokens. None: rsc-client's default (a file
+# in ~/.rsc, mode 0600), so separate stdio runs reuse one token. "memory" in
+# HTTP mode: the shared server keeps both service accounts' tokens in process
+# memory only, shared by every call, and never writes them to disk.
+_RSC_TOKEN_CACHE: str | None = None
 
 
 class _MCPRSCClient(RSCClient):
@@ -456,6 +478,8 @@ def _mcp_rsc_client(write: bool = False) -> RSCClient:
     client_app = _mcp_client_app()
     sa_file = _service_account_for(write)
     kwargs: dict[str, Any] = {"product": _MCP_PRODUCT, "product_version": _mcp_version()}
+    if _RSC_TOKEN_CACHE:
+        kwargs["token_cache"] = _RSC_TOKEN_CACHE
     if sa_file:
         kwargs["service_account_file"] = sa_file
         _note_audit(rsc_credential="read_only")
@@ -2866,6 +2890,8 @@ def _http_tls_files(args, auth_on: bool) -> tuple[str, str] | None:
             if not path.is_file():
                 raise http_auth.AuthConfigError(f"{label} file {path} does not exist")
         http_auth._check_key_file_mode(key_path)
+        strength = http_auth.check_tls_key_strength(key_path)
+        print(f"[rubrik] TLS key: {strength}; TLS 1.2 minimum", file=sys.stderr, flush=True)
         return str(cert_path), str(key_path)
     if auth_on and args.host not in _LOOPBACK_HOSTS and not _truthy_env("RUBRIK_MCP_ALLOW_PLAIN_HTTP"):
         raise http_auth.AuthConfigError(
@@ -2945,8 +2971,13 @@ def _configure_http(args) -> None:
         # The replay file keeps single-use ID-JAG checks across restarts.
         replay = (http_auth.ReplayCache(policy.rubrik_dir() / http_auth._REPLAY_FILE)
                   if cfg.trusted_issuers else None)
+        clients = http_auth.ClientRegistry()
+        revoked = http_auth.RevokedUsers()
+        # Admin changes (client registry, user revocation) reach this server's
+        # audit stream, where the operator who made them cannot change them.
+        http_auth.AdminChangeWatcher(clients, revoked, audit_logger).start()
         authz = http_auth.XaaAuthorizationServer(
-            cfg, key, http_auth.ClientRegistry(), audit=audit_logger, replay=replay
+            cfg, key, clients, audit=audit_logger, replay=replay, revoked=revoked
         )
         # Protected Resource Metadata points clients at the authorization server.
         # If this server issues no tokens itself, that is the external one.
@@ -2957,7 +2988,8 @@ def _configure_http(args) -> None:
             # LocalTokenVerifier checks aud against the resource URL itself.
             validate_token_resource=False,
         )
-        mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger)
+        mcp._token_verifier = http_auth.LocalTokenVerifier(cfg, key.public_key(), audit=audit_logger,
+                                                           revoked=revoked)
         if cfg.has_local_auth_server:
             mcp.custom_route("/token", methods=["POST"])(authz.token_endpoint)
             mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])(authz.metadata_endpoint)
@@ -2969,7 +3001,7 @@ def _configure_http(args) -> None:
         oidc_cfg = oauth_flow.OidcConfig.from_env()
         if oidc_cfg is not None:
             interactive = oauth_flow.InteractiveAuth(
-                cfg, oidc_cfg, key, http_auth.ClientRegistry(), audit=audit_logger
+                cfg, oidc_cfg, key, clients, audit=audit_logger, revoked=revoked
             )
             authz.interactive = interactive
             mcp.custom_route("/", methods=["GET"])(interactive.home)
@@ -3064,8 +3096,9 @@ def main(argv: list[str] | None = None):
     args = _parse_args(argv)
     print("[rubrik] starting", file=sys.stderr, flush=True)
     if args.transport == "http":
-        global _TRANSPORT_TOKEN
+        global _TRANSPORT_TOKEN, _RSC_TOKEN_CACHE
         _TRANSPORT_TOKEN = "transport/http"
+        _RSC_TOKEN_CACHE = "memory"
         from rubrik import http_auth
         try:
             _configure_http(args)

@@ -96,7 +96,7 @@ def app(monkeypatch, tmp_path, idp_key):
     env = {"RUBRIK_MCP_CONFIG_DIR": str(tmp_path), "RUBRIK_MCP_ISSUER": ISSUER,
            "RUBRIK_MCP_OIDC_ISSUER": IDP, "RUBRIK_MCP_OIDC_CLIENT_ID": "mcp-app",
            "RUBRIK_MCP_OIDC_CLIENT_SECRET_FILE": _secret_file(tmp_path),
-           "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers",
+           "RUBRIK_MCP_WRITE_GROUPS": "rubrik-writers", "RUBRIK_MCP_READ_GROUPS": "*",
            "RUBRIK_MCP_CIMD_ALLOWED_HOSTS": "client.example.com"}
     for k in ("RUBRIK_MCP_TRUSTED_ISSUERS", "RUBRIK_MCP_OKTA_ORG", "RUBRIK_MCP_DCR_ENABLED",
               "RUBRIK_MCP_OIDC_CLIENT_SECRET", "RUBRIK_MCP_READ_GROUPS"):
@@ -213,7 +213,8 @@ def test_full_flow_cimd_client_with_write_group(app, tmp_path):
         assert name in names, names
     issued = [e for e in events if e["event"] == "oauth_token_issued"]
     assert [e["grant_type"] for e in issued] == ["authorization_code", "refresh_token"]
-    assert all(e.get("client_ip") for e in events if e["event"] != "sso_sign_in_failed")
+    # Request events carry the client address; admin_state_loaded comes from startup, not a request.
+    assert all(e.get("client_ip") for e in events if e["event"] not in ("sso_sign_in_failed", "admin_state_loaded"))
 
 
 def test_user_without_group_gets_read_only(app):
@@ -487,7 +488,8 @@ def test_cimd_fetch_connects_to_the_checked_address(monkeypatch):
 # --- configuration ---------------------------------------------------------------
 
 def test_oidc_only_server_is_valid_and_xaa_is_refused(tmp_path):
-    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OIDC_ISSUER": IDP})
+    cfg = http_auth.XaaConfig.from_env({"RUBRIK_MCP_ISSUER": ISSUER, "RUBRIK_MCP_OIDC_ISSUER": IDP,
+                                        "RUBRIK_MCP_READ_GROUPS": "*"})
     assert cfg.trusted_issuers == []
     server = http_auth.XaaAuthorizationServer(cfg, http_auth.load_or_create_signing_key(tmp_path),
                                               http_auth.ClientRegistry(tmp_path / "c.json"))
